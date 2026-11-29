@@ -121,3 +121,11 @@ func TestSkoolCommentsPaginationAndReplies(t *testing.T) {
 		}
 	}
 }
+
+func TestSkoolPlainLinksKeepOrdinaryWebLinks(t *testing.T) {
+	export := skoolLessonExport{}
+	html := export.renderDescription("See https://example.com/guide, then continue.")
+	if !strings.Contains(html, "\"https://example.com/guide\"") || !strings.Contains(html, "</a>, then continue.") {
+		t.Fatalf("incorrect inline link: %s", html)
+	}
+}

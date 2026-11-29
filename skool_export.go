@@ -17,12 +17,15 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
 
 const skoolCompleteVersion = "skool-v2"
 const skoolManifestName = ".skool-files.json"
+
+var skoolPlainLink = regexp.MustCompile("https?://[^\\s<>]+")
 
 type skoolFiles map[string]int64
 
@@ -629,7 +632,7 @@ func (e *skoolLessonExport) renderDescription(desc string) string {
 		return ""
 	}
 	if !strings.HasPrefix(desc, "[v2]") {
-		return "<p>" + html.EscapeString(desc) + "</p>"
+		return "<p>" + e.renderPlainText(desc) + "</p>"
 	}
 	var nodes []interface{}
 	if err := json.Unmarshal([]byte(desc[4:]), &nodes); err != nil {
@@ -643,6 +646,34 @@ func (e *skoolLessonExport) renderDescription(desc string) string {
 		}
 	}
 	return page.String()
+}
+
+func (e *skoolLessonExport) renderPlainText(text string) string {
+	var rendered strings.Builder
+	end := 0
+	for _, span := range skoolPlainLink.FindAllStringIndex(text, -1) {
+		rendered.WriteString(html.EscapeString(text[end:span[0]]))
+		link := strings.TrimRight(text[span[0]:span[1]], ".,);]")
+		rendered.WriteString(e.renderAttachedLink(link, html.EscapeString(link)))
+		end = span[0] + len(link)
+	}
+	rendered.WriteString(html.EscapeString(text[end:]))
+	return rendered.String()
+}
+
+func (e *skoolLessonExport) renderAttachedLink(address, escapedLabel string) string {
+	link := skoolWebURL(address)
+	if link == nil {
+		return escapedLabel
+	}
+	if skoolResourceExtension(address) != "" {
+		name := filepath.Base(link.Path)
+		saved := e.saveAsset(address, name, "", "", false)
+		if saved != "" && skoolWebURL(saved) == nil {
+			return skoolAnchor(skoolLocalURL(saved), escapedLabel)
+		}
+	}
+	return skoolAnchor(address, escapedLabel)
 }
 
 func (e *skoolLessonExport) renderNode(page *strings.Builder, node map[string]interface{}) {
@@ -683,6 +714,27 @@ func (e *skoolLessonExport) renderNode(page *strings.Builder, node map[string]in
 			page.WriteString("<img src=\"" + html.EscapeString(saved) + "\" alt=\"" + html.EscapeString(jsonStr(attrs, "alt")) + "\">")
 		}
 		return
+	case "file", "attachment":
+		address := skoolField(attrs, "src", "href", "url", "readUrl")
+		if address != "" {
+			name := skoolField(attrs, "title", "name", "fileName")
+			if name == "" {
+				name = "Attachment"
+			}
+			mimeType := skoolField(attrs, "contentType", "mimeType")
+			saved := e.saveAsset(address, name, mimeType, "", false)
+			page.WriteString("<p>" + skoolLink(saved, name) + "</p>")
+		}
+		return
+	case "video", "videoEmbed":
+		address := skoolField(attrs, "src", "href", "url")
+		if address != "" {
+			id := sha256.Sum256([]byte(address))
+			if path := e.saveVideo(address, fmt.Sprintf("Embedded video %x", id[:6]), nil); path != "" {
+				page.WriteString("<p>" + skoolLink(path, "Open local embedded video") + "</p>")
+			}
+		}
+		return
 	case "text":
 		text := html.EscapeString(jsonStr(node, "text"))
 		for _, item := range jsonArray(node, "marks") {
@@ -698,9 +750,7 @@ func (e *skoolLessonExport) renderNode(page *strings.Builder, node map[string]in
 				text = "<s>" + text + "</s>"
 			case "link":
 				href := jsonStr(jsonMap(mark, "attrs"), "href")
-				if skoolWebURL(href) != nil {
-					text = "<a href=\"" + html.EscapeString(href) + "\">" + text + "</a>"
-				}
+				text = e.renderAttachedLink(href, text)
 			}
 		}
 		page.WriteString(text)
