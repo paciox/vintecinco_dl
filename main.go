@@ -10,6 +10,7 @@
 package main
 
 import (
+	"context"
 	"embed"
 	"fmt"
 	"os"
@@ -38,7 +39,8 @@ func main() {
 		AssetServer: &assetserver.Options{
 			Assets: assets,
 		},
-		OnStartup: app.startup,
+		OnStartup:  app.startup,
+		OnShutdown: func(context.Context) { app.closeSkoolBrowser() },
 		Bind: []interface{}{
 			app,
 		},

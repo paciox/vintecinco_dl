@@ -29,6 +29,7 @@ type App struct {
 	hotmart      HotmartState
 	teachable    TeachableState
 	kajabi       KajabiState
+	skoolLoginMu sync.Mutex
 	skool        SkoolState
 	pluralsight  PluralSightState
 	greatcourses GreatCoursesState
@@ -83,7 +84,7 @@ func (a *App) Login(email, password string) map[string]interface{} {
 	case "kajabi":
 		return a.kajabiLogin(email, password)
 	case "skool":
-		return a.skoolLogin(email, password)
+		return a.skoolLogin()
 	case "pluralsight":
 		return a.pluralsightLogin(email, password)
 	case "greatcourses":
@@ -286,6 +287,7 @@ func (a *App) Logout() {
 	case "kajabi":
 		a.kajabi = KajabiState{}
 	case "skool":
+		a.closeSkoolBrowser()
 		a.skool = SkoolState{}
 	case "pluralsight":
 		a.pluralsight = PluralSightState{}

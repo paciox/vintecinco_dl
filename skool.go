@@ -1,14 +1,18 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
-	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
+	"time"
 	"unicode"
+
+	cdpruntime "github.com/chromedp/cdproto/runtime"
+	"github.com/chromedp/chromedp"
 )
 
 // Skool API constants.
@@ -16,9 +20,6 @@ const (
 	skoolAPIBase = "https://api2.skool.com"
 	skoolWebBase = "https://www.skool.com"
 )
-
-// buildIDRegex extracts the Next.js buildId from the Skool HTML page.
-var buildIDRegex = regexp.MustCompile(`"buildId"\s*:\s*"([^"]+)"`)
 
 // SkoolGroup represents a Skool community group (producer).
 type SkoolGroup struct {
@@ -37,11 +38,15 @@ type SkoolCourse struct {
 	NumModules int
 }
 
-// SkoolState holds session cookies and cached groups.
+// SkoolState keeps the browser session and a snapshot of the user's communities.
 type SkoolState struct {
-	cookies []*http.Cookie
-	buildID string
+	browser *skoolBrowser
 	groups  []SkoolGroup
+}
+
+type skoolBrowser struct {
+	ctx   context.Context
+	close func()
 }
 
 // stripEmoji removes emoji and non-renderable symbols from a string.
@@ -59,107 +64,166 @@ func stripEmoji(s string) string {
 	return strings.TrimSpace(b.String())
 }
 
-// skoolHeaders returns HTTP headers for Skool API/web requests.
-func (a *App) skoolHeaders() map[string]string {
-	h := map[string]string{
-		"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-		"Accept":     "application/json, text/plain, */*",
-		"Origin":     skoolWebBase,
-		"Referer":    skoolWebBase + "/",
+// skoolLogin opens the official login page. Chrome handles account credentials,
+// verification, and session cookies in its own temporary browser profile.
+func (a *App) skoolLogin() map[string]interface{} {
+	fail := func(message string) map[string]interface{} {
+		return map[string]interface{}{"success": false, "error": message}
 	}
-	if len(a.skool.cookies) > 0 {
-		var parts []string
-		for _, c := range a.skool.cookies {
-			parts = append(parts, c.Name+"="+c.Value)
+	if !a.skoolLoginMu.TryLock() {
+		return fail("Skool sign-in is already open in Chrome.")
+	}
+	defer a.skoolLoginMu.Unlock()
+
+	opts := []chromedp.ExecAllocatorOption{
+		chromedp.Flag("headless", false),
+		chromedp.NoFirstRun,
+		chromedp.NoDefaultBrowserCheck,
+		chromedp.WindowSize(1100, 800),
+	}
+	root := a.ctx
+	if root == nil {
+		root = context.Background()
+	}
+	allocator, cancelAlloc := chromedp.NewExecAllocator(root, opts...)
+	ctx, cancelTab := chromedp.NewContext(allocator)
+	session := &skoolBrowser{ctx: ctx, close: func() {
+		cancelTab()
+		cancelAlloc()
+	}}
+	keep := false
+	defer func() {
+		if !keep {
+			session.close()
 		}
-		h["Cookie"] = strings.Join(parts, "; ")
+	}()
+
+	if err := chromedp.Run(ctx, chromedp.Navigate(skoolWebBase+"/login")); err != nil {
+		return fail("Could not open Chrome for Skool. Check that Chrome is installed.")
 	}
-	return h
+
+	// Only identify whether a user is signed in. Do not read account details.
+	signedIn := `(() => {
+		if (location.origin !== "https://www.skool.com" || location.pathname === "/login") return false;
+		const entry = document.getElementById("__NEXT_DATA__");
+		return !!(entry && JSON.parse(entry.textContent).props?.pageProps?.self?.id);
+	})()`
+	wait, cancelWait := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancelWait()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		var ready bool
+		err := chromedp.Run(wait, chromedp.Evaluate(signedIn, &ready))
+		if err == nil && ready {
+			break
+		}
+		select {
+		case <-wait.Done():
+			return fail("Skool sign-in was not completed. Reopen it and finish signing in on Skool in Chrome.")
+		case <-ticker.C:
+		}
+	}
+
+	groups, err := session.get(skoolAPIBase+"/self/groups?limit=50&prefs=false", false)
+	if err != nil {
+		return fail("Unable to load Skool communities. " + err.Error())
+	}
+	items, ok := groups["groups"].([]interface{})
+	if !ok {
+		return fail("Skool returned an unexpected response for communities.")
+	}
+	a.closeSkoolBrowser()
+	a.skool = SkoolState{browser: session, groups: skoolParseGroups(items)}
+	keep = true
+	return map[string]interface{}{"success": true}
 }
 
-// skoolLogin authenticates with Skool and fetches the user's groups.
-func (a *App) skoolLogin(email, password string) map[string]interface{} {
-	body, _ := json.Marshal(map[string]string{
-		"email":    email,
-		"password": password,
-	})
-
-	req, err := http.NewRequest("POST", skoolAPIBase+"/auth/login", strings.NewReader(string(body)))
-	if err != nil {
-		return map[string]interface{}{"success": false, "error": err.Error()}
+func (a *App) closeSkoolBrowser() {
+	if a.skool.browser != nil {
+		a.skool.browser.close()
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
-	req.Header.Set("Origin", skoolWebBase)
-	req.Header.Set("Referer", skoolWebBase+"/")
+}
 
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return map[string]interface{}{"success": false, "error": err.Error()}
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != 200 {
-		return map[string]interface{}{"success": false, "error": fmt.Sprintf("HTTP %d", resp.StatusCode)}
-	}
-
-	a.skool.cookies = resp.Cookies()
-
-	// Fetch buildId from main page
-	hdrs := a.skoolHeaders()
-	pageData, _, err := httpGetJSON(skoolWebBase, hdrs)
-	if err != nil {
-		return map[string]interface{}{"success": false, "error": "Failed to get buildId"}
-	}
-	m := buildIDRegex.FindSubmatch(pageData)
-	if m == nil {
-		return map[string]interface{}{"success": false, "error": "buildId not found"}
-	}
-	a.skool.buildID = string(m[1])
-
-	// Fetch groups
-	groupData, gstatus, gerr := httpGetJSON(skoolAPIBase+"/self/groups?limit=50&prefs=false", hdrs)
-	if gerr != nil || gstatus != 200 {
-		return map[string]interface{}{"success": true}
-	}
-
-	var groupsParsed map[string]interface{}
-	if json.Unmarshal(groupData, &groupsParsed) != nil {
-		return map[string]interface{}{"success": true}
-	}
-
-	groups := jsonArray(groupsParsed, "groups")
-	a.skool.groups = nil
-	for _, g := range groups {
-		gm, ok := g.(map[string]interface{})
+func skoolParseGroups(groups []interface{}) []SkoolGroup {
+	var result []SkoolGroup
+	for _, group := range groups {
+		data, ok := group.(map[string]interface{})
 		if !ok {
 			continue
 		}
-		meta := jsonMap(gm, "metadata")
-		name := ""
-		cover := ""
-		numCourses := 0
-		if meta != nil {
-			name = jsonStr(meta, "display_name")
-			cover = jsonStr(meta, "cover_small_url")
-			if nc, ok := meta["num_courses"].(float64); ok {
-				numCourses = int(nc)
-			}
+		slug := jsonStr(data, "name")
+		if slug == "" {
+			continue
 		}
+		meta := jsonMap(data, "metadata")
+		name := stripEmoji(jsonStr(meta, "display_name"))
 		if name == "" {
-			name = jsonStr(gm, "name")
+			name = slug
 		}
-		name = stripEmoji(name)
-		a.skool.groups = append(a.skool.groups, SkoolGroup{
-			Slug:       jsonStr(gm, "name"),
-			Name:       name,
-			CoverURL:   cover,
-			NumCourses: numCourses,
-			FolderName: sanitizeFilename(name),
+		numCourses, _ := meta["num_courses"].(float64)
+		result = append(result, SkoolGroup{
+			Slug: slug, Name: name, CoverURL: jsonStr(meta, "cover_small_url"),
+			NumCourses: int(numCourses), FolderName: sanitizeFilename(name),
 		})
 	}
+	return result
+}
 
-	return map[string]interface{}{"success": true}
+func (b *skoolBrowser) get(address string, classroom bool) (map[string]interface{}, error) {
+	if b == nil || b.ctx.Err() != nil {
+		return nil, fmt.Errorf("open Skool again to sign in")
+	}
+	var response struct {
+		Status int
+		Data   map[string]interface{}
+	}
+	ctx, cancel := context.WithTimeout(b.ctx, 28*time.Second)
+	defer cancel()
+	// Pass only the classroom data used by the downloader back to Go.
+	script := fmt.Sprintf(`(async () => {
+		if (location.origin !== %q) return {status: 401};
+		const response = await fetch(%q, {credentials: "include", signal: AbortSignal.timeout(22000)});
+		if (new URL(response.url).pathname === "/login") return {status: 401};
+		if (!response.ok) return {status: response.status};
+		if (!%t) return {status: response.status, data: await response.json()};
+		const doc = new DOMParser().parseFromString(await response.text(), "text/html");
+		const script = doc.getElementById("__NEXT_DATA__");
+		if (!script) return {status: response.status};
+		const props = JSON.parse(script.textContent).props?.pageProps;
+		if (!props?.self?.id) return {status: 401};
+		return {status: response.status, data: {allCourses: props.allCourses, course: props.course}};
+	})()`, skoolWebBase, address, classroom)
+	err := chromedp.Run(ctx, chromedp.Evaluate(script, &response, func(p *cdpruntime.EvaluateParams) *cdpruntime.EvaluateParams {
+		return p.WithAwaitPromise(true)
+	}))
+	if err != nil {
+		return nil, fmt.Errorf("could not read Skool in Chrome; keep its window open")
+	}
+	switch response.Status {
+	case 401:
+		return nil, fmt.Errorf("Skool sign-in is required")
+	case 403:
+		return nil, fmt.Errorf("Skool refused access (HTTP 403) in the browser")
+	case 200:
+		if response.Data != nil {
+			return response.Data, nil
+		}
+		return nil, fmt.Errorf("Skool returned an unexpected page")
+	default:
+		return nil, fmt.Errorf("Skool returned HTTP %d", response.Status)
+	}
+}
+
+func skoolClassroomURL(slug, course, module string) string {
+	address := skoolWebBase + "/" + url.PathEscape(slug) + "/classroom"
+	if course != "" {
+		address += "/" + url.PathEscape(course)
+	}
+	if module != "" {
+		address += "?md=" + url.QueryEscape(module)
+	}
+	return address
 }
 
 // skoolGetCourses returns groups as downloadable items for the frontend.
@@ -179,27 +243,13 @@ func (a *App) skoolGetCourses() []map[string]interface{} {
 }
 
 // skoolFetchGroupCourses fetches all accessible courses within a group.
-func (a *App) skoolFetchGroupCourses(slug string) []SkoolCourse {
-	hdrs := a.skoolHeaders()
-	url := fmt.Sprintf("%s/_next/data/%s/%s/classroom.json?group=%s",
-		skoolWebBase, a.skool.buildID, slug, slug)
-
-	data, _, err := httpGetJSON(url, hdrs)
+func (a *App) skoolFetchGroupCourses(slug string) ([]SkoolCourse, error) {
+	pageProps, err := a.skool.browser.get(skoolClassroomURL(slug, "", ""), true)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-
-	var parsed map[string]interface{}
-	if json.Unmarshal(data, &parsed) != nil {
-		return nil
-	}
-
-	pageProps := jsonMap(parsed, "pageProps")
-	if pageProps == nil {
-		return nil
-	}
-
 	allCourses := jsonArray(pageProps, "allCourses")
+
 	var courses []SkoolCourse
 
 	for _, c := range allCourses {
@@ -211,7 +261,7 @@ func (a *App) skoolFetchGroupCourses(slug string) []SkoolCourse {
 		if meta == nil {
 			continue
 		}
-		if _, ok := meta["hasAccess"]; !ok {
+		if !skoolHasCourseAccess(meta["hasAccess"]) {
 			continue
 		}
 		if priv, ok := meta["privacy"].(float64); ok && priv == 2 {
@@ -228,61 +278,29 @@ func (a *App) skoolFetchGroupCourses(slug string) []SkoolCourse {
 		}
 
 		courses = append(courses, SkoolCourse{
-			ID:        jsonStr(cm, "id"),
-			ShortName: jsonStr(cm, "name"),
-			Title:     title,
+			ID:         jsonStr(cm, "id"),
+			ShortName:  jsonStr(cm, "name"),
+			Title:      title,
 			NumModules: numMods,
 		})
 	}
-	return courses
+	return courses, nil
+}
+
+// Skool represents access as 0 or 1 and some responses use a boolean.
+func skoolHasCourseAccess(value interface{}) bool {
+	return value == true || value == float64(1)
 }
 
 // skoolGetModules fetches all modules (lessons) for a course.
-func (a *App) skoolGetModules(slug, courseShortName string) []map[string]interface{} {
-	hdrs := a.skoolHeaders()
-	url := fmt.Sprintf("%s/_next/data/%s/%s/classroom/%s.json?group=%s&course=%s",
-		skoolWebBase, a.skool.buildID, slug, courseShortName, slug, courseShortName)
-
-	data, _, err := httpGetJSON(url, hdrs)
+func (a *App) skoolGetModules(slug, courseShortName string) ([]map[string]interface{}, error) {
+	pageProps, err := a.skool.browser.get(skoolClassroomURL(slug, courseShortName, ""), true)
 	if err != nil {
-		return nil
+		return nil, err
 	}
-
-	var parsed map[string]interface{}
-	if json.Unmarshal(data, &parsed) != nil {
-		return nil
-	}
-
-	// Handle Next.js redirect
-	pageProps := jsonMap(parsed, "pageProps")
-	if pageProps != nil {
-		redirect := jsonStr(pageProps, "__N_REDIRECT")
-		if redirect != "" {
-			mdRegex := regexp.MustCompile(`md=([a-f0-9]+)`)
-			mdMatch := mdRegex.FindStringSubmatch(redirect)
-			if mdMatch != nil {
-				url2 := fmt.Sprintf("%s/_next/data/%s/%s/classroom/%s.json?md=%s&group=%s&course=%s",
-					skoolWebBase, a.skool.buildID, slug, courseShortName,
-					mdMatch[1], slug, courseShortName)
-				data, _, err = httpGetJSON(url2, hdrs)
-				if err != nil {
-					return nil
-				}
-				if json.Unmarshal(data, &parsed) != nil {
-					return nil
-				}
-				pageProps = jsonMap(parsed, "pageProps")
-			}
-		}
-	}
-
-	if pageProps == nil {
-		return nil
-	}
-
 	courseData := jsonMap(pageProps, "course")
 	if courseData == nil {
-		return nil
+		return nil, fmt.Errorf("Skool did not return this course's lessons")
 	}
 
 	children := jsonArray(courseData, "children")
@@ -363,29 +381,14 @@ func (a *App) skoolGetModules(slug, courseShortName string) []map[string]interfa
 		}
 	}
 
-	return modules
+	return modules, nil
 }
 
 // skoolFetchModuleDesc fetches the description for a single module by requesting
 // its page individually (the listing only includes desc for the selected module).
 func (a *App) skoolFetchModuleDesc(slug, courseShortName, moduleID string) string {
-	hdrs := a.skoolHeaders()
-	url := fmt.Sprintf("%s/_next/data/%s/%s/classroom/%s.json?md=%s&group=%s&course=%s",
-		skoolWebBase, a.skool.buildID, slug, courseShortName,
-		moduleID, slug, courseShortName)
-
-	data, _, err := httpGetJSON(url, hdrs)
+	pageProps, err := a.skool.browser.get(skoolClassroomURL(slug, courseShortName, moduleID), true)
 	if err != nil {
-		return ""
-	}
-
-	var parsed map[string]interface{}
-	if json.Unmarshal(data, &parsed) != nil {
-		return ""
-	}
-
-	pageProps := jsonMap(parsed, "pageProps")
-	if pageProps == nil {
 		return ""
 	}
 	courseData := jsonMap(pageProps, "course")
@@ -435,7 +438,11 @@ func (a *App) skoolDownloadOne(index int) bool {
 	a.emit("dl_started", map[string]interface{}{"index": index, "folder": groupDir})
 
 	// Fetch courses for this group
-	courses := a.skoolFetchGroupCourses(group.Slug)
+	courses, err := a.skoolFetchGroupCourses(group.Slug)
+	if err != nil {
+		a.emit("dl_error", map[string]interface{}{"index": index, "message": err.Error()})
+		return false
+	}
 	if len(courses) == 0 {
 		a.emit("dl_error", map[string]interface{}{"index": index, "message": "No courses found in group."})
 		return false
@@ -460,9 +467,13 @@ func (a *App) skoolDownloadOne(index int) bool {
 		a.emit("dl_progress", map[string]interface{}{
 			"index": index, "current": 0, "total": 0,
 			"filename": fmt.Sprintf("Loading course %d/%d: %s", ci+1, len(courses), course.Title),
-			"percent": 0,
+			"percent":  0,
 		})
-		modules := a.skoolGetModules(group.Slug, course.ShortName)
+		modules, err := a.skoolGetModules(group.Slug, course.ShortName)
+		if err != nil {
+			a.emit("dl_error", map[string]interface{}{"index": index, "message": err.Error()})
+			return false
+		}
 		allCourses = append(allCourses, courseModules{
 			title:     course.Title,
 			shortName: course.ShortName,
@@ -515,7 +526,7 @@ func (a *App) skoolDownloadOne(index int) bool {
 			})
 
 			// Fetch description if not in listing data
-			if (desc == "" || desc == "false") {
+			if desc == "" || desc == "false" {
 				if mid, _ := mod["moduleId"].(string); mid != "" {
 					desc = a.skoolFetchModuleDesc(group.Slug, cm.shortName, mid)
 				}

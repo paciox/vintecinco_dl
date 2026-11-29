@@ -455,6 +455,7 @@ const langs = {
   mc_cookie_hint:'Cole os cookies do MasterClass (F12 > Network > cookie header)',
   tk_url_label:'Página de login do site',
   tk_url_hint:'Digite a página de login do site: ex: meusite.thinkific.com/users/sign_in',
+  skool_login:'Entrar no Chrome',skool_hint:'Entre no site oficial da Skool no Chrome e mantenha a janela aberta durante os downloads.',
   select_subgroup:'Selecione',
   restoring:'Restaurando sessao...',
   dl_conflict_title:'Download em andamento',
@@ -486,6 +487,7 @@ const langs = {
   mc_cookie_hint:'Paste MasterClass cookies (F12 > Network > cookie header)',
   tk_url_label:'Login page URL',
   tk_url_hint:'Enter the site login page: e.g. mysite.thinkific.com/users/sign_in',
+  skool_login:'Log in with Chrome',skool_hint:'Sign in on the official Skool site in Chrome and keep that window open while downloading.',
   select_subgroup:'Select',
   restoring:'Restoring session...',
   dl_conflict_title:'Download in progress',
@@ -517,6 +519,7 @@ const langs = {
   mc_cookie_hint:'Pegue las cookies de MasterClass (F12 > Network > cookie header)',
   tk_url_label:'Página de inicio de sesión',
   tk_url_hint:'Ingresa la página de login del sitio: ej: misiitio.thinkific.com/users/sign_in',
+  skool_login:'Iniciar sesión en Chrome',skool_hint:'Inicia sesión en el sitio oficial de Skool en Chrome y mantén la ventana abierta durante las descargas.',
   select_subgroup:'Seleccione',
   restoring:'Restaurando sesion...',
   dl_conflict_title:'Descarga en curso',
@@ -547,6 +550,11 @@ function applyLang(){
   document.getElementById('email').placeholder=t('mc_cookie_label');
   document.getElementById('login-sub').textContent=t('mc_cookie_hint');
   document.getElementById('btn-login').textContent=t('login');
+ }else if(activePlatform==='skool'){
+  document.getElementById('email').style.display='none';
+  document.getElementById('password').style.display='none';
+  document.getElementById('login-sub').textContent=t('skool_hint');
+  document.getElementById('btn-login').textContent=t('skool_login');
  }else if(activePlatform==='thinkific'){
   document.getElementById('email').placeholder=t('tk_url_label');
   document.getElementById('password').placeholder=t('password');
@@ -728,6 +736,11 @@ async function selectPlatform(id,name,color){
   passEl.style.display='none';
   btn.textContent=t('login');
   document.getElementById('login-sub').textContent=t('mc_cookie_hint');
+ }else if(id==='skool'){
+  emailEl.style.display='none';
+  passEl.style.display='none';
+  btn.textContent=t('skool_login');
+  document.getElementById('login-sub').textContent=t('skool_hint');
  }else if(id==='thinkific'){
   emailEl.placeholder=t('tk_url_label');
   passEl.style.display='none';
@@ -827,7 +840,9 @@ async function doLogin(){
  const btn=document.getElementById('btn-login');
  let loginEmail='',loginPass='';
 
- if(activePlatform==='hotmart'||activePlatform==='pluralsight'||activePlatform==='masterclass'){
+ if(activePlatform==='skool'){
+  // Credentials and verification are handled on Skool's own page in Chrome.
+ }else if(activePlatform==='hotmart'||activePlatform==='pluralsight'||activePlatform==='masterclass'){
   loginEmail=emailEl.value.trim();
   if(!loginEmail)return;
   loginPass='';
@@ -882,6 +897,7 @@ async function doLogin(){
    setStatus(result.error||t('auth_fail'),'err');
    btn.disabled=false;
    btn.textContent=loginStep==='otp'?t('verify_otp'):
+    activePlatform==='skool'?t('skool_login'):
     activePlatform==='hotmart'?t('login'):
     activePlatform==='thinkific'?t('login'):
     (activePlatform==='teachable'||activePlatform==='kajabi')?t('send_otp'):t('login');
@@ -889,7 +905,7 @@ async function doLogin(){
  }catch(err){
   setStatus(t('auth_fail'),'err');
   btn.disabled=false;
-  btn.textContent=t('login');
+  btn.textContent=t(activePlatform==='skool'?'skool_login':'login');
  }
 }
 
@@ -1270,6 +1286,11 @@ async function doLogout(){
   document.getElementById('password').style.display='none';
   document.getElementById('btn-login').textContent=t('login');
   document.getElementById('login-sub').textContent=t('mc_cookie_hint');
+ }else if(activePlatform==='skool'){
+  document.getElementById('email').style.display='none';
+  document.getElementById('password').style.display='none';
+  document.getElementById('login-sub').textContent=t('skool_hint');
+  document.getElementById('btn-login').textContent=t('skool_login');
  }else if(activePlatform==='thinkific'){
   document.getElementById('email').placeholder=t('tk_url_label');
   document.getElementById('password').style.display='none';
