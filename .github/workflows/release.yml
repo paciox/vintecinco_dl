@@ -4,6 +4,12 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to build and publish
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -15,9 +21,11 @@ jobs:
     env:
       GOOS: windows
       GOARCH: amd64
-      EXE_NAME: vintecinco_dl-${{ github.ref_name }}-windows-amd64.exe
+      EXE_NAME: vintecinco_dl-${{ inputs.tag || github.ref_name }}-windows-amd64.exe
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
 
       - uses: actions/setup-go@v5
         with:
@@ -36,8 +44,8 @@ jobs:
       - name: Publish executable
         uses: softprops/action-gh-release@v2
         with:
-          name: ${{ github.ref_name }}
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: ${{ inputs.tag || github.ref_name }}
           generate_release_notes: true
           fail_on_unmatched_files: true
           files: ${{ env.EXE_NAME }}
-
