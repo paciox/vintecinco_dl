@@ -1,7 +1,6 @@
 package main
 
 import (
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -53,7 +52,7 @@ func TestSkoolAssetResumeReusesAndRepairsPDF(t *testing.T) {
 	var requests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requests.Add(1)
-		fmt.Fprint(w, data)
+		_, _ = w.Write([]byte(data))
 	}))
 	defer server.Close()
 	dir := t.TempDir()
