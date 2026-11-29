@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -66,8 +67,10 @@ func TestVideoProcessHelper(t *testing.T) {
 	case "yes":
 		time.Sleep(10 * time.Second)
 	case "spawn":
-		t.Setenv("VINTECINCO_TEST_SLEEP_MEDIA", "yes")
-		cmd := exec.Command(os.Args[0], "-test.run=^TestVideoProcessHelper$")
+		cmd := exec.Command("sleep", "10")
+		if runtime.GOOS == "windows" {
+			cmd = exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-Command", "Start-Sleep -Seconds 10")
+		}
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
