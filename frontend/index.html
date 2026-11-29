@@ -491,7 +491,7 @@ const langs = {
   dl_conflict_title:'Download in progress',
   dl_conflict_msg:'A download is already running on %s. Cancel it to start a new one or wait for it to finish.',
   cancel_and_start:'Cancel and start new',
-  wait:'Wait',continue_dl:'Continue download',incomplete:'Incomplete'},
+  wait:'Wait',continue_dl:'Resume download',incomplete:'Incomplete'},
  es:{subtitle:'Descarga tus cursos',password:'Contrasena',login:'Iniciar sesion',
   authenticating:'Autenticando...',auth_fail:'Error de autenticacion!',
   loading_courses:'Cargando cursos...',your_courses:'Tus Cursos',
@@ -692,7 +692,11 @@ async function selectPlatform(id,name,color){
   const s=sessions[id];
   products=s.products;dl={...s.dl};selected=new Set(s.selected);
   platformName=s.platformName;accentColor=s.accentColor;
-  try{await window.go.main.App.SelectPlatform(id)}catch(e){}
+  try{
+   const config=await window.go.main.App.SelectPlatform(id);
+   document.getElementById('folder-path').textContent=config.folder||'...';
+   if(!batchRunning)await refreshDownloadStatuses();
+  }catch(e){}
   showScreen('platform-courses');
   renderList();
   restoreProgressUI();
@@ -957,11 +961,13 @@ function imgError(el){
  d.innerHTML='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 016.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 014 19.5v-15A2.5 2.5 0 016.5 2z"/></svg>';
  el.replaceWith(d);
 }
-function renderList(){
+function renderList(keepSelection=false){
  const el=document.getElementById('list');el.innerHTML='';
- selected.clear();
+ if(!keepSelection)selected.clear();
  const selBtn=document.getElementById('btn-sel-all');
- if(selBtn)selBtn.classList.remove('active');
+ const allSelected=products.length>0&&selected.size===products.length;
+ if(selBtn)selBtn.classList.toggle('active',allSelected);
+ document.getElementById('sel-all-label').textContent=t(allSelected?'deselect_all':'select_all');
  if(!products.length){
   el.innerHTML='<div class="empty-state"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 016.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 014 19.5v-15A2.5 2.5 0 016.5 2z"/></svg><p>'+esc(t('no_products'))+'</p></div>';
   if(selBtn)selBtn.style.display='none';updateSelBar();return;
@@ -986,7 +992,7 @@ function renderList(){
    :p.dl_status==='partial'?' <span class="badge-partial">&#9888; '+t('incomplete')+'</span>':'';
   const datePart=p.date?esc(p.date)+' &middot; ':'';
   d.innerHTML=
-   '<input type="checkbox" class="sel-check" data-oi="'+oi+'" onchange="toggleSel('+oi+',this.checked)">'+
+   '<input type="checkbox" class="sel-check" data-oi="'+oi+'"'+(selected.has(oi)?' checked':'')+' onchange="toggleSel('+oi+',this.checked)">'+
    icon+
    '<div class="info">'+
     '<div class="name" title="'+esc(p.name)+'">'+esc(p.name)+'</div>'+
@@ -1058,6 +1064,7 @@ function clearSelection(){
  updateSelBar();
 }
 function updateSelBar(){
+ document.getElementById('btn-change-folder').disabled=batchRunning;
  const bar=document.getElementById('sel-bar');
  const back=document.querySelector('#platform-courses .b-back');
  const dlBtn=document.getElementById('btn-sel-dl');
@@ -1094,7 +1101,9 @@ function updateAll(){
    ac.innerHTML='<button class="b b-cancel" onclick="doCancel()">'+t('cancel')+'</button>';
   }else if(p.dl_status==='complete'){
    ac.innerHTML='<button class="b b-open" onclick="openCourseFolder('+p.oi+')">'+t('open_folder')+'</button>'+
-    '<button class="b b-dl" onclick="redownloadCourse('+p.oi+')">'+t('download_again')+'</button>'+
+    (activePlatform==='thinkific'
+     ?'<button class="b b-dl" onclick="startDownload('+p.oi+')">'+t('continue_dl')+'</button>'
+     :'<button class="b b-dl" onclick="redownloadCourse('+p.oi+')">'+t('download_again')+'</button>')+
     '<button class="b b-cancel" onclick="deleteCourse('+p.oi+')">'+t('delete_course')+'</button>';
   }else if(p.dl_status==='partial'){
    ac.innerHTML='<button class="b b-open" onclick="openCourseFolder('+p.oi+')">'+t('open_folder')+'</button>'+
@@ -1210,10 +1219,25 @@ async function redownloadCourse(oi){
  }catch(e){await showConfirmDlg(t('warn_title'),t('delete_error'),'OK','#ff6b6b')}
 }
 
+async function refreshDownloadStatuses(){
+ const current=products;
+ const statuses=await window.go.main.App.GetCourseDownloadStatuses(current.map(p=>p.oi));
+ if(current!==products)return;
+ current.forEach((product,i)=>{
+  product.dl_status=statuses[i];
+  product.downloaded=statuses[i]!=='none';
+ });
+}
 async function pickFolder(){
+ if(batchRunning)return;
  try{
+  const path=document.getElementById('folder-path');
   const dir=await window.go.main.App.PickFolder();
-  document.getElementById('folder-path').textContent=dir;
+  if(dir===path.textContent)return;
+  path.textContent=dir;
+  await refreshDownloadStatuses();
+  renderList(true);
+  filterList();
  }catch(e){}
 }
 function openCourseFolder(oi){window.go.main.App.OpenCourseFolder(oi)}

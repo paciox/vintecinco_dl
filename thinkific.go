@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -472,13 +474,7 @@ func (a *App) thinkificGetCourses() []map[string]interface{} {
 	result := make([]map[string]interface{}, len(courses))
 	for i, c := range courses {
 		dir := filepath.Join(a.platformDir(), c.FolderName)
-		dlStatus := courseDownloadStatus(dir)
-		if dlStatus == "complete" {
-			marker, _ := os.ReadFile(filepath.Join(dir, ".complete"))
-			if string(marker) != thinkificCompleteVersion {
-				dlStatus = "partial"
-			}
-		}
+		dlStatus := thinkificBackupStatus(dir)
 		result[i] = map[string]interface{}{
 			"name":        c.Name,
 			"preview_url": c.ImageURL,
@@ -573,7 +569,18 @@ func (a *App) thinkificParseEnrollments(data []byte, hdrs map[string]string) []T
 	return courses
 }
 
-const thinkificCompleteVersion = "thinkific-v2"
+const thinkificCompleteVersion = "thinkific-v3"
+
+func thinkificBackupStatus(dir string) string {
+	status := courseDownloadStatus(dir)
+	if status == "complete" {
+		marker, _ := os.ReadFile(filepath.Join(dir, ".complete"))
+		if string(marker) != thinkificCompleteVersion {
+			return "partial"
+		}
+	}
+	return status
+}
 
 func (a *App) thinkificDownloadBatch(indices []int) {
 	a.emit("batch_started", map[string]interface{}{"count": len(indices)})
@@ -863,12 +870,17 @@ func (a *App) thinkificDownloadPDF(id int, dest string, hdrs map[string]string) 
 	if downloadable, ok := pdf["downloadable"].(bool); ok && !downloadable {
 		return fmt.Errorf("download disabled by Thinkific")
 	}
-	if jsonStr(pdf, "url") == "" {
+	rawURL := jsonStr(pdf, "url")
+	if rawURL == "" {
 		return fmt.Errorf("missing PDF download URL")
 	}
+	return a.thinkificSavePDF(rawURL, dest, hdrs)
+}
+
+func (a *App) thinkificSavePDF(rawURL, dest string, hdrs map[string]string) error {
 	temp := dest + ".part"
 	defer os.Remove(temp)
-	if err := a.thinkificSaveAsset(jsonStr(pdf, "url"), temp, hdrs); err != nil {
+	if err := a.thinkificSaveAsset(rawURL, temp, hdrs); err != nil {
 		return fmt.Errorf("PDF download failed")
 	}
 	if !thinkificIsPDF(temp) {
@@ -884,8 +896,64 @@ func thinkificIsPDF(path string) bool {
 	}
 	defer f.Close()
 	var header [5]byte
-	_, err = io.ReadFull(f, header[:])
-	return err == nil && string(header[:]) == "%PDF-"
+	if _, err := io.ReadFull(f, header[:]); err != nil || string(header[:]) != "%PDF-" {
+		return false
+	}
+	end, err := f.Seek(0, io.SeekEnd)
+	if err != nil {
+		return false
+	}
+	tail := make([]byte, min(end, 1024))
+	if _, err := f.ReadAt(tail, end-int64(len(tail))); err != nil {
+		return false
+	}
+	return bytes.HasSuffix(bytes.TrimSpace(tail), []byte("%%EOF"))
+}
+
+func thinkificIsMP4(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return false
+	}
+
+	// Inspect top-level box boundaries without reading the video payload.
+	var fileType, metadata, media bool
+	for offset := int64(0); offset < info.Size(); {
+		var header [8]byte
+		if _, err := f.ReadAt(header[:], offset); err != nil {
+			return false
+		}
+		size := uint64(binary.BigEndian.Uint32(header[:4]))
+		headerSize := uint64(len(header))
+		if size == 1 {
+			var extended [8]byte
+			if _, err := f.ReadAt(extended[:], offset+int64(headerSize)); err != nil {
+				return false
+			}
+			size = binary.BigEndian.Uint64(extended[:])
+			headerSize += uint64(len(extended))
+		}
+		if size < headerSize || size > uint64(info.Size()-offset) {
+			return false
+		}
+		if size > headerSize {
+			switch string(header[4:]) {
+			case "ftyp":
+				fileType = true
+			case "moov":
+				metadata = true
+			case "mdat":
+				media = true
+			}
+		}
+		offset += int64(size)
+	}
+	return fileType && metadata && media
 }
 
 func (a *App) thinkificSaveAsset(rawURL, dest string, hdrs map[string]string) error {
@@ -978,10 +1046,18 @@ func (a *App) thinkificSaveAttachments(files []interface{}, safeName, chDir stri
 			name = "attachment"
 		}
 		dest := filepath.Join(chDir, fmt.Sprintf("%s - %02d - %s", safeName, i+1, sanitizeFilename(name)))
-		if info, err := os.Stat(dest); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+		isPDF := strings.EqualFold(filepath.Ext(dest), ".pdf")
+		if info, err := os.Stat(dest); err == nil && info.Mode().IsRegular() &&
+			info.Size() > 0 && (!isPDF || thinkificIsPDF(dest)) {
 			continue
 		}
-		if err := a.thinkificSaveAsset(rawURL, dest, hdrs); err != nil {
+		var err error
+		if isPDF {
+			err = a.thinkificSavePDF(rawURL, dest, hdrs)
+		} else {
+			err = a.thinkificSaveAsset(rawURL, dest, hdrs)
+		}
+		if err != nil {
 			failed++
 		}
 	}
@@ -1020,7 +1096,7 @@ func (a *App) thinkificDownloadVideo(
 	index, current, total int,
 	lessonName string,
 ) error {
-	if _, err := os.Stat(outputPath); err == nil {
+	if thinkificIsMP4(outputPath) {
 		a.emit("dl_progress", map[string]interface{}{
 			"index": index, "current": current, "total": total,
 			"filename": lessonName + " (already downloaded)", "percent": 100,
@@ -1080,12 +1156,19 @@ func (a *App) thinkificDownloadVideo(
 		})
 	}
 
-	err := a.runYtdlp(outputPath, downloadURL, progress,
+	workDir, err := os.MkdirTemp(filepath.Dir(outputPath), ".video-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(workDir)
+	temp := filepath.Join(workDir, "video.mp4")
+	err = a.runYtdlp(filepath.Join(workDir, "video.%(ext)s"), downloadURL, progress,
 		"--add-headers=Cookie:"+a.thinkific.cookies,
 		"--concurrent-fragments", "8",
+		"--abort-on-unavailable-fragments",
+		"--remux-video", "mp4",
 	)
 	if err != nil {
-		cleanYtdlpTempFiles(outputPath)
 		if a.cancel.Load() || strings.Contains(err.Error(), "cancelled") {
 			return err
 		}
@@ -1093,6 +1176,12 @@ func (a *App) thinkificDownloadVideo(
 			"index": index, "current": current, "total": total,
 			"filename": lessonName + " (video failed)", "percent": 0,
 		})
+		return err
+	}
+	if !thinkificIsMP4(temp) {
+		return fmt.Errorf("download did not contain a complete MP4")
+	}
+	if err := os.Rename(temp, outputPath); err != nil {
 		return err
 	}
 
@@ -1110,7 +1199,8 @@ func (a *App) thinkificSaveHTML(content, filePath, title string) error {
 	if content == "" {
 		return nil
 	}
-	if _, err := os.Stat(filePath); err == nil {
+	if existing, err := os.ReadFile(filePath); err == nil &&
+		bytes.HasSuffix(bytes.TrimSpace(existing), []byte("</body></html>")) {
 		return nil
 	}
 
@@ -1132,5 +1222,10 @@ img { max-width: 100%%; } a { color: #0066cc; }
 		content,
 	)
 
-	return os.WriteFile(filePath, []byte(doc), 0644)
+	temp := filePath + ".part"
+	defer os.Remove(temp)
+	if err := os.WriteFile(temp, []byte(doc), 0644); err != nil {
+		return err
+	}
+	return os.Rename(temp, filePath)
 }

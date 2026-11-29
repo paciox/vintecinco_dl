@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -20,14 +21,14 @@ type App struct {
 	activePlatform string          // currently selected platform ("kiwify", "gumroad", etc.)
 	downloadDir    string          // root folder where courses are saved
 	cancel         atomic.Bool     // signals running downloads to stop
-	ytdlpCmd       *exec.Cmd      // current yt-dlp process, if any (for kill on cancel)
-	mu             sync.Mutex     // protects ytdlpCmd
+	ytdlpCmd       *exec.Cmd       // current yt-dlp process, if any (for kill on cancel)
+	mu             sync.Mutex      // protects ytdlpCmd
 
-	kiwify      KiwifyState
-	gumroad     GumroadState
-	hotmart     HotmartState
-	teachable   TeachableState
-	kajabi      KajabiState
+	kiwify       KiwifyState
+	gumroad      GumroadState
+	hotmart      HotmartState
+	teachable    TeachableState
+	kajabi       KajabiState
 	skool        SkoolState
 	pluralsight  PluralSightState
 	greatcourses GreatCoursesState
@@ -224,6 +225,26 @@ func (a *App) courseFolderName(index int) string {
 	return ""
 }
 
+// GetCourseDownloadStatuses refreshes download state without fetching the course list.
+func (a *App) GetCourseDownloadStatuses(indices []int) []string {
+	statuses := make([]string, len(indices))
+	base := a.platformDir()
+	for i, index := range indices {
+		folder := a.courseFolderName(index)
+		if folder == "" {
+			statuses[i] = "none"
+			continue
+		}
+		dir := filepath.Join(base, folder)
+		if a.activePlatform == "thinkific" {
+			statuses[i] = thinkificBackupStatus(dir)
+		} else {
+			statuses[i] = courseDownloadStatus(dir)
+		}
+	}
+	return statuses
+}
+
 // DeleteCourse removes the entire download folder for the course at index.
 func (a *App) DeleteCourse(index int) map[string]interface{} {
 	folder := a.courseFolderName(index)
@@ -348,7 +369,7 @@ func (a *App) platformDir() string {
 	case "thinkific":
 		sub = "Thinkific"
 	}
-	if sub == "" {
+	if sub == "" || (a.activePlatform == "thinkific" && strings.EqualFold(filepath.Base(filepath.Clean(a.downloadDir)), sub)) {
 		return a.downloadDir
 	}
 	return filepath.Join(a.downloadDir, sub)
