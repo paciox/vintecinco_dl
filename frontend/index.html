@@ -1386,7 +1386,7 @@ window.runtime.EventsOn('dl_error',(data)=>{
    if(!item.querySelector('.badge-partial'))item.querySelector('.meta')?.insertAdjacentHTML('beforeend',' <span class="badge-partial">&#9888; '+t('incomplete')+'</span>');
   }
   const bf=document.getElementById('bf'+data.index);if(bf){bf.style.width='100%';bf.className='minibar-fill cancelled'}
-  const pt=document.getElementById('pt'+data.index);if(pt)pt.textContent=data.message||'Error';
+  const pt=document.getElementById('pt'+data.index);if(pt){pt.textContent=data.message||'Error';pt.title=pt.textContent}
   updateAll();
  }
  syncDlToSession();

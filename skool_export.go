@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -24,6 +25,7 @@ import (
 
 const skoolCompleteVersion = "skool-v2"
 const skoolManifestName = ".skool-files.json"
+const skoolFailureReport = "skool-incomplete.txt"
 
 var skoolPlainLink = regexp.MustCompile("https?://[^\\s<>]+")
 
@@ -137,17 +139,23 @@ func (a *App) skoolExportLesson(group, course, module, title, dir string, links 
 	page.WriteString("</h1><p>" + skoolLink(source, "Open lesson on Skool") + "</p>")
 	page.WriteString(export.renderDescription(jsonStr(metadata, "desc")))
 
-	video := jsonStr(metadata, "videoLink")
+	videoID := jsonStr(metadata, "videoId")
+	video := skoolPlaybackURL(jsonMap(props, "video"))
 	if video == "" {
-		video = skoolPlaybackURL(jsonMap(props, "video"))
+		video = jsonStr(metadata, "videoLink")
 	}
-	if video != "" {
-		if path := export.saveVideo(video, title, progress); path != "" {
+	if video != "" || videoID != "" {
+		path := export.existingVideo(title, true)
+		if path == "" && video != "" {
+			path = export.saveVideo(video, title, progress)
+		} else if path == "" {
+			export.failed = append(export.failed, "Skool did not provide a playable URL for this video")
+		}
+		if path != "" {
 			page.WriteString("<p>" + skoolLink(path, "Open local video") + "</p>")
 		}
-	} else if jsonStr(metadata, "videoId") != "" {
-		export.failed = append(export.failed, "Skool did not return the lesson video")
 	}
+
 	pinnedPosts := make(map[string]map[string]interface{})
 	var postSlugs []string
 	queuePost := func(post map[string]interface{}) {
@@ -371,7 +379,7 @@ func skoolValidAsset(path, ext string, size int64) bool {
 		}
 		r.Close()
 		return true
-	case ".mp4":
+	case ".mp4", ".m4v", ".3gp":
 		return thinkificIsMP4(path)
 	case ".gif", ".jpg", ".jpeg", ".png":
 		f, err := os.Open(path)
@@ -434,27 +442,47 @@ func (e *skoolLessonExport) saveAsset(address, name, contentType, legacy string,
 }
 
 func skoolPlaybackURL(video map[string]interface{}) string {
-	id := jsonStr(video, "playbackId")
-	token := jsonStr(video, "playbackToken")
-	if id == "" || token == "" || jsonStr(video, "drmToken") != "" {
+	id := skoolField(video, "playbackId", "playback_id")
+	token := skoolField(video, "playbackToken", "playback_token")
+	if id == "" || skoolField(video, "drmToken", "drm_token") != "" {
 		return ""
 	}
-	return "https://stream.mux.com/" + url.PathEscape(id) + ".m3u8?token=" + url.QueryEscape(token)
+	address := "https://stream.mux.com/" + url.PathEscape(id) + ".m3u8"
+	if token != "" {
+		address += "?token=" + url.QueryEscape(token)
+	}
+	return address
 }
 
-func (e *skoolLessonExport) saveVideo(address, title string, progress ProgressFn) string {
-	if skoolWebURL(address) == nil {
-		e.failed = append(e.failed, "invalid video URL")
-		return ""
-	}
+var skoolVideoExtensions = []string{".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".flv", ".3gp", ".ts"}
+
+func (e *skoolLessonExport) existingVideo(title string, includeLegacy bool) string {
 	stem := sanitizeFilename(title)
-	for _, ext := range []string{".mp4", ".mkv", ".webm", ".mov"} {
-		for _, name := range []string{stem + ext, "video" + ext} {
+	for _, ext := range skoolVideoExtensions {
+		name := stem + ext
+		if skoolValidAsset(filepath.Join(e.dir, name), ext, e.previous[name]) {
+			e.record(name)
+			return name
+		}
+		if includeLegacy {
+			name = "video" + ext
 			if skoolValidAsset(filepath.Join(e.dir, name), ext, e.previous[name]) {
 				e.record(name)
 				return name
 			}
 		}
+	}
+	return ""
+}
+
+func (e *skoolLessonExport) saveVideo(address, title string, progress ProgressFn) string {
+	target := skoolWebURL(address)
+	if target == nil {
+		e.failed = append(e.failed, "invalid video URL")
+		return ""
+	}
+	if previous := e.existingVideo(title, false); previous != "" {
+		return previous
 	}
 	work, err := os.MkdirTemp(e.dir, ".skool-video-")
 	if err != nil {
@@ -462,20 +490,115 @@ func (e *skoolLessonExport) saveVideo(address, title string, progress ProgressFn
 		return ""
 	}
 	defer os.RemoveAll(work)
-	err = e.app.runYtdlp(filepath.Join(work, "video.%(ext)s"), address, progress, "--referer", skoolWebBase+"/", "--abort-on-unavailable-fragments")
-	if err == nil {
-		for _, ext := range []string{".mp4", ".mkv", ".webm", ".mov"} {
-			temp := filepath.Join(work, "video"+ext)
-			name := stem + ext
-			if skoolValidAsset(temp, ext, 0) && os.Rename(temp, filepath.Join(e.dir, name)) == nil {
-				e.record(name)
-				e.checkpoint()
-				return name
-			}
+
+	args := []string{"--referer", skoolWebBase + "/", "--abort-on-unavailable-fragments", "--concurrent-fragments", "4"}
+	if skoolIsYouTube(target.Hostname()) {
+		// yt-dlp's standalone distribution includes the YouTube scripts, but Node
+		// is opt-in. Leave an installed Deno available as yt-dlp's preferred runtime.
+		if node, err := exec.LookPath("node"); err == nil {
+			args = append(args, "--js-runtimes", "node:"+node)
 		}
 	}
-	e.failed = append(e.failed, "could not save video")
+	stem := sanitizeFilename(title)
+	err = e.app.runYtdlp(filepath.Join(work, "video.%(ext)s"), address, progress, args...)
+	if err == nil {
+		for _, ext := range skoolVideoExtensions {
+			temp := filepath.Join(work, "video"+ext)
+			if !skoolValidAsset(temp, ext, 0) {
+				continue
+			}
+			return e.keepVideo(temp, stem+ext)
+		}
+		err = fmt.Errorf("the downloader produced no complete video file")
+	}
+
+	// Both downloaders use the same Skool-provided playback URL. If yt-dlp
+	// can't extract or assemble it, FFmpeg can still read a normal HLS master.
+	if !e.app.cancel.Load() && skoolCanRetryHLS(target, err) {
+		temp := filepath.Join(work, "stream.mp4")
+		if muxErr := e.app.runYtdlpExec(exec.Command("ffmpeg", skoolHLSArgs(address, temp)...), nil); muxErr == nil &&
+			skoolValidAsset(temp, ".mp4", 0) {
+			return e.keepVideo(temp, stem+".mp4")
+		} else if muxErr != nil {
+			err = muxErr
+		}
+	}
+	e.failed = append(e.failed, "video on "+target.Hostname()+": "+skoolVideoFailure(err))
 	return ""
+}
+
+func (e *skoolLessonExport) keepVideo(temp, name string) string {
+	if err := os.Rename(temp, filepath.Join(e.dir, name)); err != nil {
+		e.failed = append(e.failed, "the video downloaded but could not be moved into the lesson folder")
+		return ""
+	}
+	e.record(name)
+	e.checkpoint()
+	return name
+}
+
+func skoolCanRetryHLS(target *url.URL, failure error) bool {
+	if target.Scheme != "https" || target.Host != "stream.mux.com" || !strings.HasSuffix(target.Path, ".m3u8") {
+		return false
+	}
+	message := strings.ToLower(failure.Error())
+	for _, blocked := range []string{"401", "403", "404", "410", "429", "denied", "forbidden", "not found", "too many requests", "sign in", "login", "authentication", "drm", "cancelled"} {
+		if strings.Contains(message, blocked) {
+			return false
+		}
+	}
+	return true
+}
+
+func skoolHLSArgs(address, output string) []string {
+	return []string{"-nostdin", "-hide_banner", "-v", "error", "-xerror", "-y",
+		"-rw_timeout", "30000000", "-referer", skoolWebBase + "/", "-i", address,
+		"-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart", output}
+}
+
+func skoolIsYouTube(host string) bool {
+	host = strings.ToLower(host)
+	return host == "youtu.be" || host == "youtube.com" || strings.HasSuffix(host, ".youtube.com") ||
+		host == "youtube-nocookie.com" || strings.HasSuffix(host, ".youtube-nocookie.com")
+}
+
+// yt-dlp can include signed URLs or provider details in its output. Keep
+// actionable categories in the local report without copying that output.
+func skoolVideoFailure(err error) string {
+	message := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(message, "sign in"), strings.Contains(message, "private video"),
+		strings.Contains(message, "login required"), strings.Contains(message, "authentication"):
+		return "the provider requires sign-in or does not grant access to this video"
+	case strings.Contains(message, "drm"):
+		return "the provider marks this video as DRM-protected"
+	case strings.Contains(message, "javascript runtime"), strings.Contains(message, "challenge solving"),
+		strings.Contains(message, "challenge solver"):
+		return "yt-dlp could not run the provider's JavaScript video extractor"
+	case strings.Contains(message, "http error 429"), strings.Contains(message, "too many requests"):
+		return "the video provider is rate-limiting requests (HTTP 429)"
+	case strings.Contains(message, "http error 403"), strings.Contains(message, "403 forbidden"):
+		return "the video provider refused the request (HTTP 403)"
+	case strings.Contains(message, "http error 404"), strings.Contains(message, "video unavailable"),
+		strings.Contains(message, "has been removed"):
+		return "the video is unavailable at its source"
+	case strings.Contains(message, "requested format"), strings.Contains(message, "no video formats"):
+		return "the video provider did not offer a usable format to yt-dlp"
+	case strings.Contains(message, "unsupported url"):
+		return "yt-dlp does not recognize this video provider URL"
+	case strings.Contains(message, "ffmpeg"), strings.Contains(message, "ffprobe"):
+		return "FFmpeg could not process the video"
+	case strings.Contains(message, "produced no complete video"):
+		return "the downloader produced no complete video file"
+	case strings.Contains(message, "timed out"), strings.Contains(message, "timeout"),
+		strings.Contains(message, "unable to download"), strings.Contains(message, "fragment"):
+		return "the connection failed while fetching the video"
+	case strings.Contains(message, "access is denied"), strings.Contains(message, "permission denied"),
+		strings.Contains(message, "no space"), strings.Contains(message, "file name too long"):
+		return "Windows could not write the video file"
+	default:
+		return "yt-dlp could not download the video"
+	}
 }
 
 // renderDiscussion exports the full thread behind a classroom preview card.

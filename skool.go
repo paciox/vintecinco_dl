@@ -486,7 +486,11 @@ func (a *App) skoolDownloadOne(index int) bool {
 		progress(0, 0)
 		files, err := a.skoolExportLesson(group.Slug, lesson.course, lesson.module, lesson.title, lesson.dir, links, progress)
 		if err != nil {
-			failed = append(failed, lesson.title+" ("+err.Error()+")")
+			rel, relErr := filepath.Rel(groupDir, lesson.dir)
+			if relErr != nil {
+				rel = lesson.title
+			}
+			failed = append(failed, rel+": "+err.Error())
 			continue
 		}
 		for file, size := range files {
@@ -499,14 +503,19 @@ func (a *App) skoolDownloadOne(index int) bool {
 		}
 	}
 
+	if len(failed) > 0 {
+		report := fmt.Sprintf("%d incomplete lesson(s)\n\n%s\n", len(failed), strings.Join(failed, "\n"))
+		message := fmt.Sprintf("%d lessons incomplete. %s", len(failed), failed[0])
+		if err := skoolWrite(filepath.Join(groupDir, skoolFailureReport), []byte(report)); err == nil {
+			message = fmt.Sprintf("%d lessons incomplete. Use Open folder to see %s. %s", len(failed), skoolFailureReport, failed[0])
+		}
+		if !a.cancel.Load() {
+			a.emit("dl_error", map[string]interface{}{"index": index, "message": message})
+			return false
+		}
+	}
 	if a.cancel.Load() {
 		a.emit("dl_cancelled", map[string]interface{}{"index": index})
-		return false
-	}
-	if len(failed) > 0 {
-		a.emit("dl_error", map[string]interface{}{
-			"index": index, "message": fmt.Sprintf("%d lessons incomplete. %s", len(failed), failed[0]),
-		})
 		return false
 	}
 	if totalLessons == 0 {
@@ -521,6 +530,7 @@ func (a *App) skoolDownloadOne(index int) bool {
 		a.emit("dl_error", map[string]interface{}{"index": index, "message": "Could not save Skool backup status."})
 		return false
 	}
+	_ = os.Remove(filepath.Join(groupDir, skoolFailureReport))
 	a.emit("dl_complete", map[string]interface{}{"index": index, "folder": groupDir})
 	return true
 }

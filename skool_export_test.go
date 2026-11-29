@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -127,5 +128,47 @@ func TestSkoolPlainLinksKeepOrdinaryWebLinks(t *testing.T) {
 	html := export.renderDescription("See https://example.com/guide, then continue.")
 	if !strings.Contains(html, "\"https://example.com/guide\"") || !strings.Contains(html, "</a>, then continue.") {
 		t.Fatalf("incorrect inline link: %s", html)
+	}
+}
+
+func TestSkoolPlaybackURLUsesProvidedPlaybackID(t *testing.T) {
+	for _, tc := range []struct {
+		video map[string]interface{}
+		want  string
+	}{
+		{map[string]interface{}{"playbackId": "example"}, "https://stream.mux.com/example.m3u8"},
+		{map[string]interface{}{"playbackId": "example", "playbackToken": "a+b"}, "https://stream.mux.com/example.m3u8?token=a%2Bb"},
+		{map[string]interface{}{"playbackId": "example", "drmToken": "present"}, ""},
+		{nil, ""},
+	} {
+		if got := skoolPlaybackURL(tc.video); got != tc.want {
+			t.Errorf("playback URL = %q, want %q", got, tc.want)
+		}
+	}
+}
+
+func TestSkoolVideoFailureKeepsProviderSecretsOutOfReport(t *testing.T) {
+	message := skoolVideoFailure(errors.New("ERROR: unable to download fragment: HTTP Error 403: Forbidden https://example.invalid/?token=secret"))
+	if strings.Contains(message, "token") || !strings.Contains(message, "HTTP 403") {
+		t.Fatalf("unexpected report message: %s", message)
+	}
+}
+
+func TestSkoolHLSFallbackHonorsProviderDenials(t *testing.T) {
+	target, err := url.Parse("https://stream.mux.com/example.m3u8?token=example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, message := range []string{"HTTP Error 403", "DRM protected", "HTTP Error 429", "login required", "cancelled"} {
+		if skoolCanRetryHLS(target, errors.New(message)) {
+			t.Errorf("retried after %s", message)
+		}
+	}
+	if !skoolCanRetryHLS(target, errors.New("no video formats")) {
+		t.Fatal("the regular Skool HLS stream should be eligible")
+	}
+	target.Host = "example.invalid"
+	if skoolCanRetryHLS(target, errors.New("no video formats")) {
+		t.Fatal("unrelated providers should not use the Skool HLS fallback")
 	}
 }
