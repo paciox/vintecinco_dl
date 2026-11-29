@@ -172,3 +172,23 @@ func TestSkoolHLSFallbackHonorsProviderDenials(t *testing.T) {
 		t.Fatal("unrelated providers should not use the Skool HLS fallback")
 	}
 }
+
+func TestSkoolProgressCountsMediaOnlyOnce(t *testing.T) {
+	dir := t.TempDir()
+	var phases []string
+	export := skoolLessonExport{dir: dir, files: make(skoolFiles), onActivity: func(phase string) {
+		phases = append(phases, phase)
+	}}
+	for _, name := range []string{"existing.pdf", "downloaded.pdf"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("test"), 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	export.recordMedia("existing.pdf", true)
+	export.recordMedia("existing.pdf", true)
+	export.recordMedia("missing.pdf", true)
+	export.recordMedia("downloaded.pdf", false)
+	if got := strings.Join(phases, ","); got != "reused,saved" {
+		t.Fatalf("media events = %s", got)
+	}
+}

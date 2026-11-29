@@ -468,11 +468,13 @@ func (a *App) skoolDownloadOne(index int) bool {
 	totalLessons := len(lessons)
 	var failed []string
 	groupFiles := make(skoolFiles)
+	reusedFiles, downloadedFiles := 0, 0
 	for i, lesson := range lessons {
 		if a.cancel.Load() {
 			a.emit("dl_cancelled", map[string]interface{}{"index": index})
 			return false
 		}
+		phase := "checking"
 		progress := func(dl, total int64) {
 			percent := 0.0
 			if total > 0 {
@@ -480,11 +482,22 @@ func (a *App) skoolDownloadOne(index int) bool {
 			}
 			a.emit("dl_progress", map[string]interface{}{
 				"index": index, "current": i + 1, "total": totalLessons,
-				"filename": lesson.title, "percent": percent,
+				"filename": lesson.title, "percent": percent, "phase": phase,
+				"reused": reusedFiles, "saved": downloadedFiles,
 			})
 		}
+		onActivity := func(activity string) {
+			phase = activity
+			switch activity {
+			case "reused":
+				reusedFiles++
+			case "saved":
+				downloadedFiles++
+			}
+			progress(0, 0)
+		}
 		progress(0, 0)
-		files, err := a.skoolExportLesson(group.Slug, lesson.course, lesson.module, lesson.title, lesson.dir, links, progress)
+		files, err := a.skoolExportLesson(group.Slug, lesson.course, lesson.module, lesson.title, lesson.dir, links, progress, onActivity)
 		if err != nil {
 			rel, relErr := filepath.Rel(groupDir, lesson.dir)
 			if relErr != nil {
@@ -531,7 +544,9 @@ func (a *App) skoolDownloadOne(index int) bool {
 		return false
 	}
 	_ = os.Remove(filepath.Join(groupDir, skoolFailureReport))
-	a.emit("dl_complete", map[string]interface{}{"index": index, "folder": groupDir})
+	a.emit("dl_complete", map[string]interface{}{
+		"index": index, "folder": groupDir, "reused": reusedFiles, "saved": downloadedFiles,
+	})
 	return true
 }
 

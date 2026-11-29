@@ -456,6 +456,7 @@ const langs = {
   tk_url_label:'Página de login do site',
   tk_url_hint:'Digite a página de login do site: ex: meusite.thinkific.com/users/sign_in',
   skool_login:'Entrar no Chrome',skool_hint:'Entre no site oficial da Skool no Chrome e mantenha a janela aberta durante os downloads.',
+  skool_phase_checking:'Verificando aula',skool_phase_reused:'Reutilizando arquivo',skool_phase_saved:'Arquivo salvo',skool_phase_file:'Baixando arquivo',skool_phase_video:'Baixando vídeo',skool_phase_ffmpeg:'Baixando vídeo com FFmpeg',skool_files_reused:'reutilizados',skool_files_saved:'baixados',
   select_subgroup:'Selecione',
   restoring:'Restaurando sessao...',
   dl_conflict_title:'Download em andamento',
@@ -488,6 +489,7 @@ const langs = {
   tk_url_label:'Login page URL',
   tk_url_hint:'Enter the site login page: e.g. mysite.thinkific.com/users/sign_in',
   skool_login:'Log in with Chrome',skool_hint:'Sign in on the official Skool site in Chrome and keep that window open while downloading.',
+  skool_phase_checking:'Checking lesson',skool_phase_reused:'Reusing file',skool_phase_saved:'File saved',skool_phase_file:'Downloading file',skool_phase_video:'Downloading video',skool_phase_ffmpeg:'Downloading video with FFmpeg',skool_files_reused:'reused',skool_files_saved:'downloaded',
   select_subgroup:'Select',
   restoring:'Restoring session...',
   dl_conflict_title:'Download in progress',
@@ -520,6 +522,7 @@ const langs = {
   tk_url_label:'Página de inicio de sesión',
   tk_url_hint:'Ingresa la página de login del sitio: ej: misiitio.thinkific.com/users/sign_in',
   skool_login:'Iniciar sesión en Chrome',skool_hint:'Inicia sesión en el sitio oficial de Skool en Chrome y mantén la ventana abierta durante las descargas.',
+  skool_phase_checking:'Comprobando lección',skool_phase_reused:'Reutilizando archivo',skool_phase_saved:'Archivo guardado',skool_phase_file:'Descargando archivo',skool_phase_video:'Descargando vídeo',skool_phase_ffmpeg:'Descargando vídeo con FFmpeg',skool_files_reused:'reutilizados',skool_files_saved:'descargados',
   select_subgroup:'Seleccione',
   restoring:'Restaurando sesion...',
   dl_conflict_title:'Descarga en curso',
@@ -806,7 +809,7 @@ function updateMiniDl(){
  const img=platformImages[dlPlatform];
  if(img){icon.src=img;icon.style.display=''}else{icon.style.display='none'}
  document.getElementById('mini-dl-name').textContent=s.platformName+' - '+s.dl.file;
- document.getElementById('mini-dl-detail').textContent=(s.dl.current||0)+'/'+s.dl.total;
+ document.getElementById('mini-dl-detail').textContent=s.dl.phase?downloadProgressText(s.dl):(s.dl.current||0)+'/'+s.dl.total;
  const fill=document.getElementById('mini-dl-fill');
  fill.style.width=Math.min(s.dl.pct||0,100)+'%';
  fill.style.background=color;
@@ -1030,7 +1033,7 @@ function restoreProgressUI(){
   const bf=document.getElementById('bf'+dl.index);
   if(bf){bf.style.width=Math.min(dl.pct||0,100)+'%';bf.className='minibar-fill'}
   const pt=document.getElementById('pt'+dl.index);
-  if(pt)pt.textContent=(dl.current||0)+'/'+dl.total+' - '+(dl.file||'');
+  if(pt){pt.textContent=downloadProgressText(dl);pt.title=pt.textContent}
  }
  updateAll();
 }
@@ -1330,16 +1333,28 @@ window.runtime.EventsOn('dl_started',(data)=>{
  syncDlToSession();
 });
 
+function downloadProgressText(state){
+ const count=(state.current||0)+'/'+state.total;
+ const file=state.file||'';
+ if(!state.phase)return count+' - '+file;
+ return count+' · '+skoolTransferSummary(state)+' · '+t('skool_phase_'+state.phase)+' · '+file;
+}
+
+function skoolTransferSummary(state){
+ return state.reused+' '+t('skool_files_reused')+' · '+state.saved+' '+t('skool_files_saved');
+}
+
 window.runtime.EventsOn('dl_progress',(data)=>{
  const filePct=data.percent||0;
  const overallPct=data.total>0?((Math.max(data.current-1,0)+(filePct/100))/data.total)*100:filePct;
  dl.index=data.index;dl.current=data.current;dl.total=data.total;
  dl.pct=overallPct;dl.file=data.filename;dl.status='downloading';
+ dl.phase=data.phase;dl.reused=data.reused;dl.saved=data.saved;
  if(activePlatform===dlPlatform){
   const bf=document.getElementById('bf'+data.index);
   const pt=document.getElementById('pt'+data.index);
   if(bf){bf.style.width=Math.min(overallPct,100)+'%';bf.className='minibar-fill'}
-  if(pt)pt.textContent=(data.current||0)+'/'+data.total+' - '+data.filename;
+  if(pt){pt.textContent=downloadProgressText(dl);pt.title=pt.textContent}
  }
  syncDlToSession();
 });
@@ -1358,7 +1373,10 @@ window.runtime.EventsOn('dl_complete',(data)=>{
    }
   }
   const bf=document.getElementById('bf'+data.index);if(bf){bf.style.width='100%';bf.className='minibar-fill done'}
-  const pt=document.getElementById('pt'+data.index);if(pt)pt.textContent=t('complete');
+  const pt=document.getElementById('pt'+data.index);if(pt){
+   pt.textContent=data.saved===undefined?t('complete'):t('complete')+' · '+skoolTransferSummary(data);
+   pt.title=pt.textContent;
+  }
   const p=products.find(x=>x.oi===data.index);if(p){p.downloaded=true;p.dl_status='complete'}
   updateAll();
  }

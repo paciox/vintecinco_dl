@@ -88,11 +88,12 @@ func skoolWriteFiles(dir string, files skoolFiles) error {
 }
 
 type skoolLessonExport struct {
-	app      *App
-	dir      string
-	previous skoolFiles
-	files    skoolFiles
-	failed   []string
+	app        *App
+	dir        string
+	previous   skoolFiles
+	files      skoolFiles
+	failed     []string
+	onActivity func(string)
 }
 
 func (e *skoolLessonExport) record(name string) {
@@ -104,6 +105,25 @@ func (e *skoolLessonExport) record(name string) {
 	e.files[name] = info.Size()
 }
 
+func (e *skoolLessonExport) activity(phase string) {
+	if e.onActivity != nil {
+		e.onActivity(phase)
+	}
+}
+
+func (e *skoolLessonExport) recordMedia(name string, reused bool) {
+	_, seen := e.files[name]
+	e.record(name)
+	if _, verified := e.files[name]; seen || !verified {
+		return
+	}
+	if reused {
+		e.activity("reused")
+	} else {
+		e.activity("saved")
+	}
+}
+
 func (e *skoolLessonExport) checkpoint() {
 	for name, size := range e.files {
 		e.previous[name] = size
@@ -113,7 +133,7 @@ func (e *skoolLessonExport) checkpoint() {
 	}
 }
 
-func (a *App) skoolExportLesson(group, course, module, title, dir string, links map[string]string, progress ProgressFn) (skoolFiles, error) {
+func (a *App) skoolExportLesson(group, course, module, title, dir string, links map[string]string, progress ProgressFn, onActivity func(string)) (skoolFiles, error) {
 	if module == "" {
 		return nil, fmt.Errorf("missing lesson ID")
 	}
@@ -129,7 +149,7 @@ func (a *App) skoolExportLesson(group, course, module, title, dir string, links 
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return nil, fmt.Errorf("could not create the lesson folder")
 	}
-	export := skoolLessonExport{app: a, dir: dir, previous: skoolReadFiles(dir), files: make(skoolFiles)}
+	export := skoolLessonExport{app: a, dir: dir, previous: skoolReadFiles(dir), files: make(skoolFiles), onActivity: onActivity}
 
 	var page strings.Builder
 	page.WriteString("<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>")
@@ -413,7 +433,7 @@ func (e *skoolLessonExport) saveAsset(address, name, contentType, legacy string,
 		}
 	}
 	if legacy != "" && skoolValidAsset(filepath.Join(e.dir, legacy), ext, e.previous[legacy]) {
-		e.record(legacy)
+		e.recordMedia(legacy, true)
 		return filepath.ToSlash(legacy)
 	}
 	query := target.Query()
@@ -427,7 +447,9 @@ func (e *skoolLessonExport) saveAsset(address, name, contentType, legacy string,
 	id := sha256.Sum256([]byte(target.Scheme + "://" + target.Host + target.Path + "?" + query.Encode()))
 	file := filepath.Join("assets", fmt.Sprintf("%x%s", id[:10], ext))
 	path := filepath.Join(e.dir, file)
-	if !skoolValidAsset(path, ext, e.previous[file]) {
+	reused := skoolValidAsset(path, ext, e.previous[file])
+	if !reused {
+		e.activity("file")
 		temp := path + ".pending"
 		defer os.Remove(temp)
 		err := e.app.downloadToFile(address, temp, map[string]string{"Referer": skoolWebBase + "/"}, nil)
@@ -436,7 +458,7 @@ func (e *skoolLessonExport) saveAsset(address, name, contentType, legacy string,
 			return address
 		}
 	}
-	e.record(file)
+	e.recordMedia(file, reused)
 	e.checkpoint()
 	return filepath.ToSlash(file)
 }
@@ -461,13 +483,13 @@ func (e *skoolLessonExport) existingVideo(title string, includeLegacy bool) stri
 	for _, ext := range skoolVideoExtensions {
 		name := stem + ext
 		if skoolValidAsset(filepath.Join(e.dir, name), ext, e.previous[name]) {
-			e.record(name)
+			e.recordMedia(name, true)
 			return name
 		}
 		if includeLegacy {
 			name = "video" + ext
 			if skoolValidAsset(filepath.Join(e.dir, name), ext, e.previous[name]) {
-				e.record(name)
+				e.recordMedia(name, true)
 				return name
 			}
 		}
@@ -500,6 +522,7 @@ func (e *skoolLessonExport) saveVideo(address, title string, progress ProgressFn
 		}
 	}
 	stem := sanitizeFilename(title)
+	e.activity("video")
 	err = e.app.runYtdlp(filepath.Join(work, "video.%(ext)s"), address, progress, args...)
 	if err == nil {
 		for _, ext := range skoolVideoExtensions {
@@ -515,6 +538,7 @@ func (e *skoolLessonExport) saveVideo(address, title string, progress ProgressFn
 	// Both downloaders use the same Skool-provided playback URL. If yt-dlp
 	// can't extract or assemble it, FFmpeg can still read a normal HLS master.
 	if !e.app.cancel.Load() && skoolCanRetryHLS(target, err) {
+		e.activity("ffmpeg")
 		temp := filepath.Join(work, "stream.mp4")
 		if muxErr := e.app.runYtdlpExec(exec.Command("ffmpeg", skoolHLSArgs(address, temp)...), nil); muxErr == nil &&
 			skoolValidAsset(temp, ".mp4", 0) {
@@ -532,7 +556,7 @@ func (e *skoolLessonExport) keepVideo(temp, name string) string {
 		e.failed = append(e.failed, "the video downloaded but could not be moved into the lesson folder")
 		return ""
 	}
-	e.record(name)
+	e.recordMedia(name, false)
 	e.checkpoint()
 	return name
 }
