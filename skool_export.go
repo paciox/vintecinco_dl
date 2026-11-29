@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -161,14 +162,23 @@ func (a *App) skoolExportLesson(group, course, module, title, dir string, links 
 	page.WriteString(export.renderDescription(jsonStr(metadata, "desc")))
 
 	videoID := jsonStr(metadata, "videoId")
-	video := skoolPlaybackURL(jsonMap(props, "video"))
+	hosted := jsonMap(props, "video")
+	video := skoolPlaybackURL(hosted)
+	durationMS, _ := metadata["videoLenMs"].(float64)
+	if hostedDurationMS, ok := hosted["duration"].(float64); ok && hostedDurationMS > 0 {
+		durationMS = hostedDurationMS
+	}
+	expectedDuration := time.Duration(durationMS * float64(time.Millisecond))
 	if video == "" {
 		video = jsonStr(metadata, "videoLink")
 	}
 	if video != "" || videoID != "" {
 		path := export.existingVideo(title, true)
+		if path == "" {
+			path = export.recoverStagedVideo(title, expectedDuration)
+		}
 		if path == "" && video != "" {
-			path = export.saveVideo(video, title, progress)
+			path = export.saveVideo(video, title, progress, expectedDuration)
 		} else if path == "" {
 			export.failed = append(export.failed, "Skool did not provide a playable URL for this video")
 		}
@@ -512,14 +522,7 @@ func (e *skoolLessonExport) existingVideo(title string, includeLegacy bool) stri
 // the network, leaving the previous copy available until the backup is verified.
 func (e *skoolLessonExport) recoverLegacyVideo(title string) string {
 	stem := sanitizeFilename(title)
-	trimmed := strings.TrimRight(stem, " .")
-	suffix := stem[len(trimmed):]
-	if suffix == "" {
-		return ""
-	}
-	// Also check the form with # used by Windows-backed filesystems when a
-	// directory name with a trailing period was imported.
-	for _, legacy := range []string{e.dir + suffix, e.dir + strings.ReplaceAll(suffix, ".", "#")} {
+	for _, legacy := range skoolLegacyLessonDirs(e.dir, title) {
 		for _, ext := range skoolVideoExtensions {
 			name := stem + ext
 			source := filepath.Join(legacy, name)
@@ -534,6 +537,15 @@ func (e *skoolLessonExport) recoverLegacyVideo(title string) string {
 		}
 	}
 	return ""
+}
+
+func skoolLegacyLessonDirs(dir, title string) []string {
+	stem := sanitizeFilename(title)
+	suffix := stem[len(strings.TrimRight(stem, " .")):]
+	if suffix == "" {
+		return nil
+	}
+	return []string{dir + suffix, dir + strings.ReplaceAll(suffix, ".", "#")}
 }
 
 func skoolCopyLegacyVideo(source, dest string) error {
@@ -558,7 +570,7 @@ func skoolCopyLegacyVideo(source, dest string) error {
 	return os.Rename(temp.Name(), dest)
 }
 
-func (e *skoolLessonExport) saveVideo(address, title string, progress ProgressFn) string {
+func (e *skoolLessonExport) saveVideo(address, title string, progress ProgressFn, expected time.Duration) string {
 	target := skoolWebURL(address)
 	if target == nil {
 		e.failed = append(e.failed, "invalid video URL")
@@ -567,24 +579,37 @@ func (e *skoolLessonExport) saveVideo(address, title string, progress ProgressFn
 	if previous := e.existingVideo(title, false); previous != "" {
 		return previous
 	}
-	work, err := os.MkdirTemp(e.dir, ".skool-video-")
+	args := []string{"--referer", skoolWebBase + "/", "--no-playlist", "--abort-on-unavailable-fragments", "--concurrent-fragments", "4"}
+	if skoolIsYouTube(target.Hostname()) {
+		if node, err := exec.LookPath("node"); err == nil {
+			args = append(args, "--js-runtimes", "node:"+node)
+		}
+	}
+	if expected <= 0 && len(e.stagedVideoPaths(title)) > 0 {
+		e.activity("checking")
+		expected = e.probeVideoDuration(address, args)
+	}
+	if saved := e.recoverStagedVideo(title, expected); saved != "" {
+		return saved
+	}
+	if e.app.cancel.Load() {
+		return ""
+	}
+
+	work, err := os.MkdirTemp(e.dir, skoolVideoWorkPrefix(title))
 	if err != nil {
 		e.failed = append(e.failed, "could not create the video work folder")
 		return ""
 	}
 	defer os.RemoveAll(work)
 
-	args := []string{"--referer", skoolWebBase + "/", "--abort-on-unavailable-fragments", "--concurrent-fragments", "4"}
-	if skoolIsYouTube(target.Hostname()) {
-		// yt-dlp's standalone distribution includes the YouTube scripts, but Node
-		// is opt-in. Leave an installed Deno available as yt-dlp's preferred runtime.
-		if node, err := exec.LookPath("node"); err == nil {
-			args = append(args, "--js-runtimes", "node:"+node)
-		}
-	}
 	stem := sanitizeFilename(title)
 	e.activity("video")
-	err = e.app.runYtdlp(filepath.Join(work, "video.%(ext)s"), address, progress, args...)
+	const idleTimeout = 2 * time.Minute
+	err = e.app.runYtdlpWithIdleTimeout(filepath.Join(work, "video.%(ext)s"), address, progress, idleTimeout, args...)
+	if err != nil && skoolFullStagedVideo(filepath.Join(work, "video.mp4"), expected) {
+		return e.keepVideo(filepath.Join(work, "video.mp4"), stem+".mp4")
+	}
 	if err == nil {
 		for _, ext := range skoolVideoExtensions {
 			temp := filepath.Join(work, "video"+ext)
@@ -601,7 +626,7 @@ func (e *skoolLessonExport) saveVideo(address, title string, progress ProgressFn
 	if !e.app.cancel.Load() && skoolCanRetryHLS(target, err) {
 		e.activity("ffmpeg")
 		temp := filepath.Join(work, "stream.mp4")
-		if muxErr := e.app.runYtdlpExec(exec.Command("ffmpeg", skoolHLSArgs(address, temp)...), nil); muxErr == nil &&
+		if muxErr := e.app.runMediaCommand(exec.Command("ffmpeg", skoolHLSArgs(address, temp)...), nil, idleTimeout); (muxErr == nil || skoolFullStagedVideo(temp, expected)) &&
 			skoolValidAsset(temp, ".mp4", 0) {
 			return e.keepVideo(temp, stem+".mp4")
 		} else if muxErr != nil {
@@ -610,6 +635,20 @@ func (e *skoolLessonExport) saveVideo(address, title string, progress ProgressFn
 	}
 	e.failed = append(e.failed, "video on "+target.Hostname()+": "+skoolVideoFailure(err))
 	return ""
+}
+
+func (e *skoolLessonExport) probeVideoDuration(address string, options []string) time.Duration {
+	args := append(append([]string{}, options...), "--skip-download", "--print", "duration", "--", address)
+	var duration time.Duration
+	err := e.app.runMediaCommandOutput(exec.Command("yt-dlp", args...), nil, 30*time.Second, func(line string) {
+		if seconds, err := strconv.ParseFloat(strings.TrimSpace(line), 64); err == nil && seconds > 0 && seconds < 24*60*60 {
+			duration = time.Duration(seconds * float64(time.Second))
+		}
+	})
+	if err != nil {
+		return 0
+	}
+	return duration
 }
 
 func (e *skoolLessonExport) keepVideo(temp, name string) string {
@@ -638,7 +677,7 @@ func skoolCanRetryHLS(target *url.URL, failure error) bool {
 func skoolHLSArgs(address, output string) []string {
 	return []string{"-nostdin", "-hide_banner", "-v", "error", "-xerror", "-y",
 		"-rw_timeout", "30000000", "-referer", skoolWebBase + "/", "-i", address,
-		"-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart", output}
+		"-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-movflags", "+faststart", "-progress", "pipe:1", "-nostats", output}
 }
 
 func skoolIsYouTube(host string) bool {
@@ -826,7 +865,8 @@ func (e *skoolLessonExport) renderPost(page *strings.Builder, post map[string]in
 			continue
 		}
 		title := fmt.Sprintf("Discussion video %s %d", jsonStr(post, "id"), i+1)
-		if saved := e.saveVideo(address, title, nil); saved != "" {
+		durationMS, _ := strconv.ParseFloat(jsonStr(video, "len_ms"), 64)
+		if saved := e.saveVideo(address, title, nil, time.Duration(durationMS*float64(time.Millisecond))); saved != "" {
 			page.WriteString("<p>" + skoolLink(saved, "Open local discussion video") + "</p>")
 		}
 	}
@@ -938,7 +978,7 @@ func (e *skoolLessonExport) renderNode(page *strings.Builder, node map[string]in
 		address := skoolField(attrs, "src", "href", "url")
 		if address != "" {
 			id := sha256.Sum256([]byte(address))
-			if path := e.saveVideo(address, fmt.Sprintf("Embedded video %x", id[:6]), nil); path != "" {
+			if path := e.saveVideo(address, fmt.Sprintf("Embedded video %x", id[:6]), nil, 0); path != "" {
 				page.WriteString("<p>" + skoolLink(path, "Open local embedded video") + "</p>")
 			}
 		}

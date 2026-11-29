@@ -13,7 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -261,6 +261,10 @@ func (a *App) runYtdlpArgs(args []string, onProgress ProgressFn) error {
 //
 // extraArgs are appended before the output template and URL.
 func (a *App) runYtdlp(outputTemplate, videoURL string, onProgress ProgressFn, extraArgs ...string) error {
+	return a.runYtdlpWithIdleTimeout(outputTemplate, videoURL, onProgress, 0, extraArgs...)
+}
+
+func (a *App) runYtdlpWithIdleTimeout(outputTemplate, videoURL string, onProgress ProgressFn, idle time.Duration, extraArgs ...string) error {
 	args := []string{
 		"--no-check-certificates",
 		"--progress", "--newline",
@@ -275,81 +279,149 @@ func (a *App) runYtdlp(outputTemplate, videoURL string, onProgress ProgressFn, e
 	}
 	args = append(args, extraArgs...)
 	args = append(args, "-o", outputTemplate, videoURL)
-	return a.runYtdlpArgs(args, onProgress)
+	return a.runMediaCommand(exec.Command("yt-dlp", args...), onProgress, idle)
 }
 
 // runYtdlpExec starts a yt-dlp command and parses its stdout+stderr for progress
 // percentages. The process is stored in a.ytdlpCmd so it can be killed on cancel.
 // Progress is normalized to 0-1000 range for the ProgressFn callback.
 func (a *App) runYtdlpExec(cmd *exec.Cmd, onProgress ProgressFn) error {
+	return a.runMediaCommand(cmd, onProgress, 0)
+}
+
+type mediaProcessOutput struct {
+	output    io.Writer
+	lastWrite atomic.Int64
+}
+
+func (o *mediaProcessOutput) Write(data []byte) (int, error) {
+	o.lastWrite.Store(time.Now().UnixNano())
+	return o.output.Write(data)
+}
+
+func (a *App) runMediaCommand(cmd *exec.Cmd, onProgress ProgressFn, idle time.Duration) error {
+	return a.runMediaCommandOutput(cmd, onProgress, idle, nil)
+}
+
+func (a *App) runMediaCommandOutput(cmd *exec.Cmd, onProgress ProgressFn, idle time.Duration, onLine func(string)) error {
 	cmd.SysProcAttr = ytdlpSysProcAttr()
 	cmd.Env = append(os.Environ(), "PYTHONUNBUFFERED=1")
 
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		return err
-	}
+	reader, writer := io.Pipe()
+	defer reader.Close()
+	defer writer.Close()
+	output := &mediaProcessOutput{output: writer}
+	output.lastWrite.Store(time.Now().UnixNano())
+	// Let os/exec own and close the process pipes. A descendant holding a
+	// handle open must not keep Wait or the progress scanner blocked.
+	cmd.Stdout = output
+	cmd.Stderr = output
+	cmd.WaitDelay = 5 * time.Second
 
-	// Merge stdout and stderr into a single reader so the scanner sees all output.
-	// yt-dlp writes progress to stdout and errors to stderr.
-	pr, pw := io.Pipe()
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() { defer wg.Done(); io.Copy(pw, stdoutPipe) }()
-	go func() { defer wg.Done(); io.Copy(pw, stderrPipe) }()
-	go func() { wg.Wait(); pw.Close() }()
-
-	// Store reference so Cancel() can kill the process
 	a.mu.Lock()
-	a.ytdlpCmd = cmd
+	if a.cancel.Load() {
+		a.mu.Unlock()
+		return fmt.Errorf("cancelled")
+	}
+	startErr := cmd.Start()
+	if startErr == nil {
+		a.ytdlpCmd = cmd
+	}
 	a.mu.Unlock()
-
+	if startErr != nil {
+		return startErr
+	}
 	defer func() {
 		a.mu.Lock()
-		a.ytdlpCmd = nil
+		if a.ytdlpCmd == cmd {
+			a.ytdlpCmd = nil
+		}
 		a.mu.Unlock()
 	}()
 
-	if err := cmd.Start(); err != nil {
-		pr.Close()
-		return err
+	wait := make(chan error, 1)
+	processDone := make(chan struct{})
+	go func() {
+		err := cmd.Wait()
+		close(processDone)
+		_ = writer.Close()
+		wait <- err
+	}()
+
+	var timedOut atomic.Bool
+	if idle > 0 {
+		go func() {
+			ticker := time.NewTicker(min(idle/2, 5*time.Second))
+			defer ticker.Stop()
+			for {
+				select {
+				case <-processDone:
+					return
+				case now := <-ticker.C:
+					if now.Sub(time.Unix(0, output.lastWrite.Load())) >= idle {
+						timedOut.Store(true)
+						_ = cmd.Process.Kill()
+						return
+					}
+				}
+			}
+		}()
 	}
 
-	scanner := bufio.NewScanner(pr)
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	scanner.Split(scanLinesOrCR)
-
-	lastLine := ""
+	lastLine, reportedError := "", ""
 	for scanner.Scan() {
 		if a.cancel.Load() {
-			cmd.Process.Kill()
-			cmd.Wait()
-			pr.Close()
+			_ = cmd.Process.Kill()
+			_ = reader.Close()
+			<-wait
 			return fmt.Errorf("cancelled")
 		}
 		line := scanner.Text()
+		if onLine != nil {
+			onLine(line)
+		}
 		if strings.TrimSpace(line) != "" {
 			lastLine = strings.TrimSpace(line)
+			if strings.Contains(strings.ToLower(lastLine), "error:") {
+				reportedError = lastLine
+			}
 		}
-		if m := percentRegex.FindStringSubmatch(line); m != nil {
-			pct, _ := strconv.ParseFloat(m[1], 64)
-			if onProgress != nil {
-				// Scale 0-100% to 0-1000 for integer precision
-				onProgress(int64(pct*10), 1000)
+		if onProgress != nil {
+			if m := percentRegex.FindStringSubmatch(line); m != nil {
+				if pct, err := strconv.ParseFloat(m[1], 64); err == nil {
+					onProgress(int64(pct*10), 1000)
+				}
 			}
 		}
 	}
 
-	if err := cmd.Wait(); err != nil {
-		if lastLine != "" {
-			return fmt.Errorf("%s", lastLine)
-		}
-		return err
+	scanErr := scanner.Err()
+	if scanErr != nil {
+		_ = cmd.Process.Kill()
+		_ = reader.Close()
 	}
-	return nil
+	waitErr := <-wait
+	if a.cancel.Load() {
+		return fmt.Errorf("cancelled")
+	}
+	if timedOut.Load() && waitErr != nil {
+		return fmt.Errorf("video process timed out without output")
+	}
+	if scanErr != nil {
+		return fmt.Errorf("could not read video downloader output: %w", scanErr)
+	}
+	if waitErr != nil {
+		if reportedError != "" {
+			return fmt.Errorf("%s: %w", reportedError, waitErr)
+		}
+		if lastLine != "" {
+			return fmt.Errorf("%s: %w", lastLine, waitErr)
+		}
+	}
+	return waitErr
 }
 
 // scanLinesOrCR is a bufio.SplitFunc that splits on \n or \r.
