@@ -1117,7 +1117,7 @@ function updateAll(){
    ac.innerHTML='<button class="b b-cancel" onclick="doCancel()">'+t('cancel')+'</button>';
   }else if(p.dl_status==='complete'){
    ac.innerHTML='<button class="b b-open" onclick="openCourseFolder('+p.oi+')">'+t('open_folder')+'</button>'+
-    (activePlatform==='thinkific'
+    ((activePlatform==='thinkific'||activePlatform==='skool')
      ?'<button class="b b-dl" onclick="startDownload('+p.oi+')">'+t('continue_dl')+'</button>'
      :'<button class="b b-dl" onclick="redownloadCourse('+p.oi+')">'+t('download_again')+'</button>')+
     '<button class="b b-cancel" onclick="deleteCourse('+p.oi+')">'+t('delete_course')+'</button>';
@@ -1370,8 +1370,21 @@ window.runtime.EventsOn('dl_complete',(data)=>{
 
 window.runtime.EventsOn('dl_error',(data)=>{
  dl.status='idle';
+ if(dlPlatform==='skool'&&dl.folder){
+  const markPartial=list=>{
+   const course=list?.find(x=>x.oi===data.index);
+   if(course){course.dl_status='partial';course.downloaded=true}
+  };
+  if(activePlatform===dlPlatform)markPartial(products);
+  markPartial(sessions[dlPlatform]?.products);
+ }
  if(activePlatform===dlPlatform){
   const item=document.getElementById('c'+data.index);if(item)item.classList.remove('active-dl');
+  if(item&&dlPlatform==='skool'&&dl.folder){
+   item.classList.remove('downloaded-item');item.classList.add('partial-item');
+   item.querySelector('.badge-done')?.remove();
+   if(!item.querySelector('.badge-partial'))item.querySelector('.meta')?.insertAdjacentHTML('beforeend',' <span class="badge-partial">&#9888; '+t('incomplete')+'</span>');
+  }
   const bf=document.getElementById('bf'+data.index);if(bf){bf.style.width='100%';bf.className='minibar-fill cancelled'}
   const pt=document.getElementById('pt'+data.index);if(pt)pt.textContent=data.message||'Error';
   updateAll();

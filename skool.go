@@ -177,6 +177,7 @@ func (b *skoolBrowser) get(address string, classroom bool) (map[string]interface
 	var response struct {
 		Status int
 		Data   map[string]interface{}
+		Body   string
 	}
 	ctx, cancel := context.WithTimeout(b.ctx, 28*time.Second)
 	defer cancel()
@@ -186,13 +187,13 @@ func (b *skoolBrowser) get(address string, classroom bool) (map[string]interface
 		const response = await fetch(%q, {credentials: "include", signal: AbortSignal.timeout(22000)});
 		if (new URL(response.url).pathname === "/login") return {status: 401};
 		if (!response.ok) return {status: response.status};
-		if (!%t) return {status: response.status, data: await response.json()};
+		if (!%t) return {status: response.status, body: await response.text()};
 		const doc = new DOMParser().parseFromString(await response.text(), "text/html");
 		const script = doc.getElementById("__NEXT_DATA__");
 		if (!script) return {status: response.status};
 		const props = JSON.parse(script.textContent).props?.pageProps;
 		if (!props?.self?.id) return {status: 401};
-		return {status: response.status, data: {allCourses: props.allCourses, course: props.course}};
+		return {status: response.status, data: {allCourses: props.allCourses, course: props.course, selectedModule: props.selectedModule, pinnedPosts: props.pinnedPosts, video: props.video, postTree: props.postTree}};
 	})()`, skoolWebBase, address, classroom)
 	err := chromedp.Run(ctx, chromedp.Evaluate(script, &response, func(p *cdpruntime.EvaluateParams) *cdpruntime.EvaluateParams {
 		return p.WithAwaitPromise(true)
@@ -206,6 +207,15 @@ func (b *skoolBrowser) get(address string, classroom bool) (map[string]interface
 	case 403:
 		return nil, fmt.Errorf("Skool refused access (HTTP 403) in the browser")
 	case 200:
+		if response.Body != "" {
+			if err := json.Unmarshal([]byte(response.Body), &response.Data); err != nil {
+				return nil, fmt.Errorf("Skool returned an unexpected response")
+			}
+			var cursor struct{ Last json.RawMessage }
+			if json.Unmarshal([]byte(response.Body), &cursor) == nil && len(cursor.Last) > 0 && response.Data != nil {
+				response.Data["last"] = strings.Trim(string(cursor.Last), "\"")
+			}
+		}
 		if response.Data != nil {
 			return response.Data, nil
 		}
@@ -230,7 +240,7 @@ func skoolClassroomURL(slug, course, module string) string {
 func (a *App) skoolGetCourses() []map[string]interface{} {
 	result := make([]map[string]interface{}, len(a.skool.groups))
 	for i, g := range a.skool.groups {
-		dlStatus := courseDownloadStatus(filepath.Join(a.platformDir(), g.FolderName))
+		dlStatus := skoolBackupStatus(filepath.Join(a.platformDir(), g.FolderName))
 		result[i] = map[string]interface{}{
 			"name":        g.Name,
 			"preview_url": g.CoverURL,
@@ -334,12 +344,10 @@ func (a *App) skoolGetModules(slug, courseShortName string) ([]map[string]interf
 				continue
 			}
 			modules = append(modules, map[string]interface{}{
-				"section":   courseTitle,
-				"title":     jsonStr(sectionMeta, "title"),
-				"videoLink": jsonStr(sectionMeta, "videoLink"),
-				"desc":      jsonStr(sectionMeta, "desc"),
-				"resources": jsonStr(sectionMeta, "resources"),
-				"moduleId":  jsonStr(sectionCourse, "id"),
+				"section": courseTitle,
+				"title":   jsonStr(sectionMeta, "title"),
+
+				"moduleId": jsonStr(sectionCourse, "id"),
 			})
 			continue
 		}
@@ -371,57 +379,15 @@ func (a *App) skoolGetModules(slug, courseShortName string) ([]map[string]interf
 			}
 
 			modules = append(modules, map[string]interface{}{
-				"section":   sectionTitle,
-				"title":     jsonStr(modMeta, "title"),
-				"videoLink": jsonStr(modMeta, "videoLink"),
-				"desc":      jsonStr(modMeta, "desc"),
-				"resources": jsonStr(modMeta, "resources"),
-				"moduleId":  jsonStr(modCourse, "id"),
+				"section": sectionTitle,
+				"title":   jsonStr(modMeta, "title"),
+
+				"moduleId": jsonStr(modCourse, "id"),
 			})
 		}
 	}
 
 	return modules, nil
-}
-
-// skoolFetchModuleDesc fetches the description for a single module by requesting
-// its page individually (the listing only includes desc for the selected module).
-func (a *App) skoolFetchModuleDesc(slug, courseShortName, moduleID string) string {
-	pageProps, err := a.skool.browser.get(skoolClassroomURL(slug, courseShortName, moduleID), true)
-	if err != nil {
-		return ""
-	}
-	courseData := jsonMap(pageProps, "course")
-	if courseData == nil {
-		return ""
-	}
-
-	// Find the module in children (it should now have desc populated)
-	var findDesc func(children []interface{}) string
-	findDesc = func(children []interface{}) string {
-		for _, child := range children {
-			cm, _ := child.(map[string]interface{})
-			if cm == nil {
-				continue
-			}
-			cc := jsonMap(cm, "course")
-			if cc != nil && jsonStr(cc, "id") == moduleID {
-				meta := jsonMap(cc, "metadata")
-				if meta != nil {
-					return jsonStr(meta, "desc")
-				}
-			}
-			// Check nested children (inside sets)
-			if sub := jsonArray(cm, "children"); len(sub) > 0 {
-				if d := findDesc(sub); d != "" {
-					return d
-				}
-			}
-		}
-		return ""
-	}
-
-	return findDesc(jsonArray(courseData, "children"))
 }
 
 // skoolDownloadOne downloads all courses from a single Skool group.
@@ -433,9 +399,18 @@ func (a *App) skoolDownloadOne(index int) bool {
 
 	group := a.skool.groups[index]
 	groupDir := filepath.Join(a.platformDir(), group.FolderName)
-	os.MkdirAll(groupDir, 0755)
+	if err := os.MkdirAll(groupDir, 0755); err != nil {
+		a.emit("dl_error", map[string]interface{}{"index": index, "message": "Could not create the Skool backup folder."})
+		return false
+	}
 
 	a.emit("dl_started", map[string]interface{}{"index": index, "folder": groupDir})
+
+	marker := filepath.Join(groupDir, ".complete")
+	if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
+		a.emit("dl_error", map[string]interface{}{"index": index, "message": "Could not reset Skool backup status."})
+		return false
+	}
 
 	// Fetch courses for this group
 	courses, err := a.skoolFetchGroupCourses(group.Slug)
@@ -448,17 +423,11 @@ func (a *App) skoolDownloadOne(index int) bool {
 		return false
 	}
 
-	// Fetch all modules and count total lessons for progress
-	type courseModules struct {
-		title     string
-		shortName string
-		courseNum int
-		modules   []map[string]interface{}
+	type lesson struct {
+		course, module, title, dir string
 	}
-
-	var allCourses []courseModules
-	totalLessons := 0
-
+	var lessons []lesson
+	links := make(map[string]string)
 	for ci, course := range courses {
 		if a.cancel.Load() {
 			a.emit("dl_cancelled", map[string]interface{}{"index": index})
@@ -474,287 +443,86 @@ func (a *App) skoolDownloadOne(index int) bool {
 			a.emit("dl_error", map[string]interface{}{"index": index, "message": err.Error()})
 			return false
 		}
-		allCourses = append(allCourses, courseModules{
-			title:     course.Title,
-			shortName: course.ShortName,
-			courseNum: ci + 1,
-			modules:   modules,
-		})
-		totalLessons += len(modules)
-	}
-
-	currentLesson := 0
-
-	for _, cm := range allCourses {
-		if a.cancel.Load() {
-			a.emit("dl_cancelled", map[string]interface{}{"index": index})
-			return false
-		}
-
-		courseDir := filepath.Join(groupDir, sanitizeFilename(fmt.Sprintf("%02d - %s", cm.courseNum, cm.title)))
+		courseDir := filepath.Join(groupDir, sanitizeFilename(fmt.Sprintf("%02d - %s", ci+1, course.Title)))
 		currentSection := ""
 		sectionNum := 0
 		lessonNum := 0
-
-		for _, mod := range cm.modules {
-			if a.cancel.Load() {
-				a.emit("dl_cancelled", map[string]interface{}{"index": index})
-				return false
-			}
-
-			section := mod["section"].(string)
-			title := mod["title"].(string)
-			videoLink, _ := mod["videoLink"].(string)
-			desc, _ := mod["desc"].(string)
-			resourcesStr, _ := mod["resources"].(string)
-
+		for _, mod := range modules {
+			section := jsonStr(mod, "section")
+			title := jsonStr(mod, "title")
 			if section != currentSection {
 				currentSection = section
 				sectionNum++
 				lessonNum = 0
 			}
 			lessonNum++
-			currentLesson++
-
 			sectionDir := filepath.Join(courseDir, sanitizeFilename(fmt.Sprintf("%02d - %s", sectionNum, section)))
-			lessonDir := filepath.Join(sectionDir, sanitizeFilename(fmt.Sprintf("%02d - %s", lessonNum, title)))
-			os.MkdirAll(lessonDir, 0755)
-
-			a.emit("dl_progress", map[string]interface{}{
-				"index": index, "current": currentLesson, "total": totalLessons,
-				"filename": title, "percent": 0,
-			})
-
-			// Fetch description if not in listing data
-			if desc == "" || desc == "false" {
-				if mid, _ := mod["moduleId"].(string); mid != "" {
-					desc = a.skoolFetchModuleDesc(group.Slug, cm.shortName, mid)
-				}
-			}
-
-			// Save description as HTML
-			if desc != "" && desc != "[v2][{\"type\":\"paragraph\"}]" {
-				descPath := filepath.Join(lessonDir, "description.html")
-				if _, err := os.Stat(descPath); os.IsNotExist(err) {
-					html := skoolDescToHTML(desc)
-					os.WriteFile(descPath, []byte(html), 0644)
-				}
-			}
-
-			// Download video
-			if videoLink != "" {
-				if !videoExists(lessonDir) && !skoolVideoExists(lessonDir, title) {
-					cleanURL := videoLink
-					if strings.Contains(videoLink, "?") {
-						cleanURL = strings.Split(videoLink, "?")[0]
-					}
-					if strings.Contains(videoLink, "vimeo.com") {
-						cleanURL = strings.Split(videoLink, "?")[0]
-					}
-
-					outputTemplate := filepath.Join(lessonDir, sanitizeFilename(title)+".%(ext)s")
-					progress := func(dl, tb int64) {
-						pct := 50.0
-						if tb > 0 {
-							pct = float64(dl) / float64(tb) * 100.0
-						}
-						a.emit("dl_progress", map[string]interface{}{
-							"index": index, "current": currentLesson, "total": totalLessons,
-							"filename": title, "percent": pct,
-						})
-					}
-
-					extraArgs := []string{}
-					if strings.Contains(videoLink, "vimeo.com") {
-						extraArgs = append(extraArgs, "--referer", skoolWebBase+"/")
-					}
-					if err := a.runYtdlp(outputTemplate, cleanURL, progress, extraArgs...); err != nil {
-						cleanYtdlpTempFiles(outputTemplate)
-					}
-				}
-			}
-
-			// Download resources
-			if resourcesStr != "" {
-				var resources []map[string]interface{}
-				if json.Unmarshal([]byte(resourcesStr), &resources) == nil {
-					for _, res := range resources {
-						resTitle, _ := res["title"].(string)
-						resLink, _ := res["link"].(string)
-						if resLink == "" || resTitle == "" {
-							continue
-						}
-
-						if strings.HasPrefix(resLink, "http") {
-							ext := filepath.Ext(strings.Split(resLink, "?")[0])
-							downloadExts := map[string]bool{
-								".pdf": true, ".zip": true, ".doc": true, ".docx": true,
-								".xls": true, ".xlsx": true, ".ppt": true, ".pptx": true,
-								".png": true, ".jpg": true, ".mp3": true,
-							}
-							if downloadExts[strings.ToLower(ext)] {
-								filePath := filepath.Join(lessonDir, sanitizeFilename(resTitle)+ext)
-								if _, err := os.Stat(filePath); os.IsNotExist(err) {
-									downloadToFileSimple(resLink, filePath, map[string]string{
-										"User-Agent": "Mozilla/5.0",
-									})
-								}
-								continue
-							}
-						}
-
-						resPath := filepath.Join(lessonDir, sanitizeFilename(resTitle)+".txt")
-						if _, err := os.Stat(resPath); os.IsNotExist(err) {
-							os.WriteFile(resPath, []byte(resTitle+"\n"+resLink+"\n"), 0644)
-						}
-					}
-				}
+			dir := filepath.Join(sectionDir, sanitizeFilename(fmt.Sprintf("%02d - %s", lessonNum, title)))
+			module := jsonStr(mod, "moduleId")
+			lessons = append(lessons, lesson{course.ShortName, module, title, dir})
+			if module != "" {
+				links[module] = filepath.Join(dir, "description.html")
 			}
 		}
 	}
-
-	markCourseComplete(groupDir)
-	a.emit("dl_complete", map[string]interface{}{"index": index, "folder": groupDir})
-	return true
-}
-
-// skoolDescToHTML converts a Skool [v2] rich-text description to simple HTML.
-// The format is a TipTap/ProseMirror JSON array prefixed with "[v2]".
-func skoolDescToHTML(desc string) string {
-	if !strings.HasPrefix(desc, "[v2]") {
-		// Plain text — wrap in paragraphs
-		return "<p>" + strings.ReplaceAll(desc, "\n", "</p><p>") + "</p>"
-	}
-	raw := desc[4:]
-	var nodes []interface{}
-	if json.Unmarshal([]byte(raw), &nodes) != nil {
-		return desc
-	}
-	var b strings.Builder
-	b.WriteString("<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>\n")
-	for _, n := range nodes {
-		nm, _ := n.(map[string]interface{})
-		if nm == nil {
+	totalLessons := len(lessons)
+	var failed []string
+	groupFiles := make(skoolFiles)
+	for i, lesson := range lessons {
+		if a.cancel.Load() {
+			a.emit("dl_cancelled", map[string]interface{}{"index": index})
+			return false
+		}
+		progress := func(dl, total int64) {
+			percent := 0.0
+			if total > 0 {
+				percent = float64(dl) * 100 / float64(total)
+			}
+			a.emit("dl_progress", map[string]interface{}{
+				"index": index, "current": i + 1, "total": totalLessons,
+				"filename": lesson.title, "percent": percent,
+			})
+		}
+		progress(0, 0)
+		files, err := a.skoolExportLesson(group.Slug, lesson.course, lesson.module, lesson.title, lesson.dir, links, progress)
+		if err != nil {
+			failed = append(failed, lesson.title+" ("+err.Error()+")")
 			continue
 		}
-		skoolRenderNode(&b, nm)
-	}
-	b.WriteString("</body></html>")
-	return b.String()
-}
-
-func skoolRenderNode(b *strings.Builder, node map[string]interface{}) {
-	ntype := jsonStr(node, "type")
-	content := jsonArray(node, "content")
-
-	switch ntype {
-	case "paragraph":
-		b.WriteString("<p>")
-		for _, c := range content {
-			if cm, ok := c.(map[string]interface{}); ok {
-				skoolRenderNode(b, cm)
+		for file, size := range files {
+			path, err := filepath.Rel(groupDir, filepath.Join(lesson.dir, file))
+			if err != nil || !filepath.IsLocal(path) {
+				failed = append(failed, lesson.title+" (could not verify the file path)")
+				continue
 			}
-		}
-		b.WriteString("</p>\n")
-	case "heading":
-		level := "2"
-		if l, ok := node["attrs"].(map[string]interface{}); ok {
-			if lv, ok := l["level"].(float64); ok {
-				level = fmt.Sprintf("%d", int(lv))
-			}
-		}
-		b.WriteString("<h" + level + ">")
-		for _, c := range content {
-			if cm, ok := c.(map[string]interface{}); ok {
-				skoolRenderNode(b, cm)
-			}
-		}
-		b.WriteString("</h" + level + ">\n")
-	case "text":
-		text := jsonStr(node, "text")
-		marks := jsonArray(node, "marks")
-		for _, m := range marks {
-			if mm, ok := m.(map[string]interface{}); ok {
-				switch jsonStr(mm, "type") {
-				case "bold":
-					text = "<b>" + text + "</b>"
-				case "italic":
-					text = "<i>" + text + "</i>"
-				case "link":
-					attrs, _ := mm["attrs"].(map[string]interface{})
-					href := jsonStr(attrs, "href")
-					if href != "" {
-						text = "<a href=\"" + href + "\">" + text + "</a>"
-					}
-				}
-			}
-		}
-		b.WriteString(text)
-	case "unorderedList", "bulletList":
-		b.WriteString("<ul>\n")
-		for _, c := range content {
-			if cm, ok := c.(map[string]interface{}); ok {
-				skoolRenderNode(b, cm)
-			}
-		}
-		b.WriteString("</ul>\n")
-	case "orderedList":
-		b.WriteString("<ol>\n")
-		for _, c := range content {
-			if cm, ok := c.(map[string]interface{}); ok {
-				skoolRenderNode(b, cm)
-			}
-		}
-		b.WriteString("</ol>\n")
-	case "listItem":
-		b.WriteString("<li>")
-		for _, c := range content {
-			if cm, ok := c.(map[string]interface{}); ok {
-				skoolRenderNode(b, cm)
-			}
-		}
-		b.WriteString("</li>\n")
-	case "image":
-		attrs, _ := node["attrs"].(map[string]interface{})
-		src := jsonStr(attrs, "src")
-		if src != "" {
-			b.WriteString("<img src=\"" + src + "\">\n")
-		}
-	case "blockquote":
-		b.WriteString("<blockquote>")
-		for _, c := range content {
-			if cm, ok := c.(map[string]interface{}); ok {
-				skoolRenderNode(b, cm)
-			}
-		}
-		b.WriteString("</blockquote>\n")
-	default:
-		for _, c := range content {
-			if cm, ok := c.(map[string]interface{}); ok {
-				skoolRenderNode(b, cm)
-			}
+			groupFiles[path] = size
 		}
 	}
-}
 
-// skoolVideoExists checks if a video file with the given title already exists.
-func skoolVideoExists(dir, title string) bool {
-	sanitized := sanitizeFilename(title)
-	entries, err := os.ReadDir(dir)
-	if err != nil {
+	if a.cancel.Load() {
+		a.emit("dl_cancelled", map[string]interface{}{"index": index})
 		return false
 	}
-	for _, e := range entries {
-		if !e.IsDir() {
-			name := e.Name()
-			ext := filepath.Ext(name)
-			base := strings.TrimSuffix(name, ext)
-			if base == sanitized && (ext == ".mp4" || ext == ".mkv" || ext == ".webm") {
-				return true
-			}
-		}
+	if len(failed) > 0 {
+		a.emit("dl_error", map[string]interface{}{
+			"index": index, "message": fmt.Sprintf("%d lessons incomplete. %s", len(failed), failed[0]),
+		})
+		return false
 	}
-	return false
+	if totalLessons == 0 {
+		a.emit("dl_error", map[string]interface{}{"index": index, "message": "Skool returned no lessons."})
+		return false
+	}
+	if err := skoolWriteFiles(groupDir, groupFiles); err != nil {
+		a.emit("dl_error", map[string]interface{}{"index": index, "message": "Could not save the Skool backup file list."})
+		return false
+	}
+	if err := skoolWrite(marker, []byte(skoolCompleteVersion)); err != nil {
+		a.emit("dl_error", map[string]interface{}{"index": index, "message": "Could not save Skool backup status."})
+		return false
+	}
+	a.emit("dl_complete", map[string]interface{}{"index": index, "folder": groupDir})
+	return true
 }
 
 // skoolDownloadBatch downloads multiple Skool groups sequentially.

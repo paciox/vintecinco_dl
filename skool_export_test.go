@@ -1,0 +1,124 @@
+package main
+
+import (
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+func TestSkoolBackupStatusChecksManifest(t *testing.T) {
+	dir := t.TempDir()
+	marker := filepath.Join(dir, ".complete")
+	if err := os.WriteFile(marker, []byte("done"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if status := skoolBackupStatus(dir); status != "partial" {
+		t.Fatalf("legacy status = %s", status)
+	}
+	file := "description.html"
+	if err := skoolWrite(filepath.Join(dir, file), []byte("full lesson")); err != nil {
+		t.Fatal(err)
+	}
+	if err := skoolWriteFiles(dir, skoolFiles{file: 11}); err != nil {
+		t.Fatal(err)
+	}
+	if err := skoolWrite(marker, []byte(skoolCompleteVersion)); err != nil {
+		t.Fatal(err)
+	}
+	if status := skoolBackupStatus(dir); status != "complete" {
+		t.Fatalf("verified status = %s", status)
+	}
+	if err := skoolWrite(filepath.Join(dir, file), []byte("full")); err != nil {
+		t.Fatal(err)
+	}
+	if status := skoolBackupStatus(dir); status != "partial" {
+		t.Fatalf("truncated status = %s", status)
+	}
+	if err := os.Remove(filepath.Join(dir, file)); err != nil {
+		t.Fatal(err)
+	}
+	if status := skoolBackupStatus(dir); status != "partial" {
+		t.Fatalf("missing file status = %s", status)
+	}
+}
+
+func TestSkoolAssetResumeReusesAndRepairsPDF(t *testing.T) {
+	const data = "%PDF-1.7\nfixture\n%%EOF\n"
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		fmt.Fprint(w, data)
+	}))
+	defer server.Close()
+	dir := t.TempDir()
+	asset := server.URL + "/example.pdf"
+	export := skoolLessonExport{app: &App{}, dir: dir, previous: skoolReadFiles(dir), files: make(skoolFiles)}
+	saved := export.saveAsset(asset, "Guide", "", "", false)
+	if len(export.failed) != 0 || !strings.HasPrefix(saved, "assets/") {
+		t.Fatalf("initial download = %q, errors = %v", saved, export.failed)
+	}
+	export.previous = skoolReadFiles(dir)
+	export.saveAsset(asset, "Guide", "", "", false)
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("valid file was downloaded again: %d requests", got)
+	}
+	if err := os.WriteFile(filepath.Join(dir, filepath.FromSlash(saved)), []byte("%PDF-1.7\nfixture"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	export.saveAsset(asset, "Guide", "", "", false)
+	if got := requests.Load(); got != 2 {
+		t.Fatalf("truncated file was not repaired: %d requests", got)
+	}
+	if content, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(saved))); err != nil || string(content) != data {
+		t.Fatalf("repaired file = %q, error = %v", content, err)
+	}
+}
+
+func TestSkoolCommentsPaginationAndReplies(t *testing.T) {
+	const cursor = "1795968377323198000"
+	comment := func(id, text string, replies ...interface{}) map[string]interface{} {
+		return map[string]interface{}{
+			"post":     map[string]interface{}{"id": id, "metadata": map[string]interface{}{"content": text}},
+			"children": replies,
+		}
+	}
+	first := comment("first", "First comment", comment("reply", "A reply"))
+	second := comment("second", "Second page comment")
+	calls := 0
+	read := func(address string, classroom bool) (map[string]interface{}, error) {
+		u, err := url.Parse(address)
+		if err != nil {
+			t.Fatal(err)
+		}
+		calls++
+		if classroom || u.Query().Get("group-id") != "group" {
+			t.Fatalf("unexpected comment endpoint %s", address)
+		}
+		if calls == 1 {
+			return map[string]interface{}{"last": cursor, "post_tree": map[string]interface{}{"children": []interface{}{first}}}, nil
+		}
+		if u.Query().Get("created-gt") != cursor || calls != 2 {
+			t.Fatalf("unexpected pagination request %s", address)
+		}
+		return map[string]interface{}{"last": "0", "post_tree": map[string]interface{}{"children": []interface{}{second, first}}}, nil
+	}
+	export := skoolLessonExport{}
+	var page strings.Builder
+	seen := make(map[string]bool)
+	if err := skoolReadComments("post", "group", read, func() bool { return false }, func(node map[string]interface{}) {
+		export.renderComment(&page, node, seen)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, text := range []string{"First comment", "A reply", "Second page comment"} {
+		if strings.Count(page.String(), text) != 1 {
+			t.Fatalf("found the wrong count of %q in %s", text, page.String())
+		}
+	}
+}

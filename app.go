@@ -237,9 +237,12 @@ func (a *App) GetCourseDownloadStatuses(indices []int) []string {
 			continue
 		}
 		dir := filepath.Join(base, folder)
-		if a.activePlatform == "thinkific" {
+		switch a.activePlatform {
+		case "thinkific":
 			statuses[i] = thinkificBackupStatus(dir)
-		} else {
+		case "skool":
+			statuses[i] = skoolBackupStatus(dir)
+		default:
 			statuses[i] = courseDownloadStatus(dir)
 		}
 	}
