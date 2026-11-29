@@ -192,3 +192,39 @@ func TestSkoolProgressCountsMediaOnlyOnce(t *testing.T) {
 		t.Fatalf("media events = %s", got)
 	}
 }
+
+func TestSkoolResumeRecoversTrailingDotVideo(t *testing.T) {
+	root := t.TempDir()
+	title := "Example lesson."
+	name := skoolLessonFolderName("02 - " + title)
+	if name != "02 - Example lesson" {
+		t.Fatalf("portable name = %q", name)
+	}
+	dir := filepath.Join(root, name)
+	legacy := dir + "#"
+	for _, folder := range []string{dir, legacy} {
+		if err := os.MkdirAll(folder, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	video := "Example lesson..mp4"
+	data := []byte("\x00\x00\x00\x0cftypmp42\x00\x00\x00\x0cmoovdata\x00\x00\x00\x0cmdatdata")
+	source := filepath.Join(legacy, video)
+	if err := os.WriteFile(source, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	var reused int
+	export := skoolLessonExport{dir: dir, previous: make(skoolFiles), files: make(skoolFiles), onActivity: func(phase string) {
+		if phase == "reused" {
+			reused++
+		}
+	}}
+	if got := export.existingVideo(title, true); got != video || reused != 1 {
+		t.Fatalf("recovered = %q, reused = %d, errors = %v", got, reused, export.failed)
+	}
+	for _, path := range []string{source, filepath.Join(dir, video)} {
+		if !skoolValidAsset(path, ".mp4", int64(len(data))) {
+			t.Fatalf("missing or invalid file: %s", path)
+		}
+	}
+}

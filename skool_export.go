@@ -12,6 +12,7 @@ import (
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+	"io"
 	"mime"
 	"net/http"
 	"net/url"
@@ -478,6 +479,12 @@ func skoolPlaybackURL(video map[string]interface{}) string {
 
 var skoolVideoExtensions = []string{".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi", ".flv", ".3gp", ".ts"}
 
+// A trailing dot or space is interpreted differently by Win32 programs and
+// Go's long-path filesystem calls. Use one portable name for every lesson.
+func skoolLessonFolderName(name string) string {
+	return strings.TrimRight(sanitizeFilename(name), " .")
+}
+
 func (e *skoolLessonExport) existingVideo(title string, includeLegacy bool) string {
 	stem := sanitizeFilename(title)
 	for _, ext := range skoolVideoExtensions {
@@ -494,7 +501,61 @@ func (e *skoolLessonExport) existingVideo(title string, includeLegacy bool) stri
 			}
 		}
 	}
+	if includeLegacy {
+		return e.recoverLegacyVideo(title)
+	}
 	return ""
+}
+
+// Older backups can contain a second directory for a lesson whose title ends
+// in a period. Copy a verified video into the portable directory before trying
+// the network, leaving the previous copy available until the backup is verified.
+func (e *skoolLessonExport) recoverLegacyVideo(title string) string {
+	stem := sanitizeFilename(title)
+	trimmed := strings.TrimRight(stem, " .")
+	suffix := stem[len(trimmed):]
+	if suffix == "" {
+		return ""
+	}
+	// Also check the form with # used by Windows-backed filesystems when a
+	// directory name with a trailing period was imported.
+	for _, legacy := range []string{e.dir + suffix, e.dir + strings.ReplaceAll(suffix, ".", "#")} {
+		for _, ext := range skoolVideoExtensions {
+			name := stem + ext
+			source := filepath.Join(legacy, name)
+			if !skoolValidAsset(source, ext, e.previous[name]) {
+				continue
+			}
+			if err := skoolCopyLegacyVideo(source, filepath.Join(e.dir, name)); err == nil {
+				e.recordMedia(name, true)
+				e.checkpoint()
+				return name
+			}
+		}
+	}
+	return ""
+}
+
+func skoolCopyLegacyVideo(source, dest string) error {
+	input, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	temp, err := os.CreateTemp(filepath.Dir(dest), ".skool-reuse-*.part")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(temp.Name())
+	_, copyErr := io.Copy(temp, input)
+	closeErr := temp.Close()
+	if copyErr != nil {
+		return copyErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(temp.Name(), dest)
 }
 
 func (e *skoolLessonExport) saveVideo(address, title string, progress ProgressFn) string {

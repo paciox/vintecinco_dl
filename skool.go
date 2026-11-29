@@ -457,7 +457,7 @@ func (a *App) skoolDownloadOne(index int) bool {
 			}
 			lessonNum++
 			sectionDir := filepath.Join(courseDir, sanitizeFilename(fmt.Sprintf("%02d - %s", sectionNum, section)))
-			dir := filepath.Join(sectionDir, sanitizeFilename(fmt.Sprintf("%02d - %s", lessonNum, title)))
+			dir := filepath.Join(sectionDir, skoolLessonFolderName(fmt.Sprintf("%02d - %s", lessonNum, title)))
 			module := jsonStr(mod, "moduleId")
 			lessons = append(lessons, lesson{course.ShortName, module, title, dir})
 			if module != "" {
