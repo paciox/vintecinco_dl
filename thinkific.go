@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -21,10 +23,10 @@ import (
 
 // ThinkificState holds session cookies, detected base URL, and cached course list.
 type ThinkificState struct {
-	cookies     string
-	baseURL     string // e.g. "https://mysite.thinkific.com"
-	courses     []ThinkificCourse
-	cachedSlugs []string // slugs harvested from the live browser during login
+	cookies        string
+	baseURL        string // e.g. "https://mysite.thinkific.com"
+	courses        []ThinkificCourse
+	libraryCourses []ThinkificCourse // rendered learner courses collected during login
 }
 
 // ThinkificCourse represents a single enrolled course.
@@ -37,14 +39,14 @@ type ThinkificCourse struct {
 
 // Pre-compiled regexes used inside thinkific functions.
 var (
-	thinkificBaseURLRe    = regexp.MustCompile(`(https?://[^/]+).*`)                       // strips path from URL
-	thinkificPathRe       = regexp.MustCompile(`https?://[^/]+(.*)`)                       // captures path portion
-	thinkificOGImageRe1   = regexp.MustCompile(`(?i)property=["']og:image["']\s+content=["']([^"']+)["']`)
-	thinkificOGImageRe2   = regexp.MustCompile(`(?i)content=["']([^"']+)["']\s+property=["']og:image["']`)
-	thinkificOGImageRe3   = regexp.MustCompile(`(?i)<meta[^>]+og:image[^>]+content=["']([^"']+)["']`)
-	thinkificCoverOGRe    = regexp.MustCompile(`property=["']og:image["']\s+content=["']([^"']+)["']`)
-	thinkificPlayerEmbRe  = regexp.MustCompile(`player\.thinkific\.com/embed/([a-f0-9-]+)`)
-	thinkificMp4Re        = regexp.MustCompile(`https?://[^\s"']+\.mp4`)
+	thinkificBaseURLRe   = regexp.MustCompile(`(https?://[^/]+).*`) // strips path from URL
+	thinkificPathRe      = regexp.MustCompile(`https?://[^/]+(.*)`) // captures path portion
+	thinkificOGImageRe1  = regexp.MustCompile(`(?i)property=["']og:image["']\s+content=["']([^"']+)["']`)
+	thinkificOGImageRe2  = regexp.MustCompile(`(?i)content=["']([^"']+)["']\s+property=["']og:image["']`)
+	thinkificOGImageRe3  = regexp.MustCompile(`(?i)<meta[^>]+og:image[^>]+content=["']([^"']+)["']`)
+	thinkificCoverOGRe   = regexp.MustCompile(`property=["']og:image["']\s+content=["']([^"']+)["']`)
+	thinkificPlayerEmbRe = regexp.MustCompile(`player\.thinkific\.com/embed/([a-f0-9-]+)`)
+	thinkificMp4Re       = regexp.MustCompile(`https?://[^\s"']+\.mp4`)
 )
 
 // ── Login via Browser (chromedp) ────────────────────────────────────────────
@@ -147,7 +149,6 @@ func (a *App) thinkificLogin(siteURL, _ string) map[string]interface{} {
 		return nil
 	}))
 
-
 	defer func() {
 		cancelCtx()
 		cancelAlloc()
@@ -214,64 +215,40 @@ func (a *App) thinkificLogin(siteURL, _ string) map[string]interface{} {
 		}
 	}
 
-	// Let session cookies fully stabilise.
-	time.Sleep(1 * time.Second)
+	// Collect rendered enrollment links while the authenticated browser is open.
+	courses := thinkificBrowseLibrary(ctx, baseURL)
 
-	// ── Navigate to /enrollments to merge any new cookies ─────────────────
-	_ = chromedp.Run(ctx,
-		chromedp.Navigate(baseURL+"/enrollments"),
-		chromedp.Sleep(3*time.Second),
-		chromedp.ActionFunc(func(ctx context.Context) error {
-			newCookies, e := storage.GetCookies().Do(ctx)
-			if e != nil {
-				return nil // non-fatal
-			}
-			existing := map[string]int{}
-			for i, c := range capturedCookies {
-				existing[c.Name] = i
-			}
-			for _, c := range newCookies {
-				if idx, ok := existing[c.Name]; ok {
-					capturedCookies[idx].Value = c.Value
-				} else {
-					capturedCookies = append(capturedCookies, c)
-				}
-			}
-			return nil
-		}),
-	)
+	var refreshedCookies []*network.Cookie
+	if err := chromedp.Run(ctx, chromedp.ActionFunc(func(ctx context.Context) error {
+		var err error
+		refreshedCookies, err = storage.GetCookies().Do(ctx)
+		return err
+	})); err == nil {
+		capturedCookies = refreshedCookies
+	}
 
-	// ── Build cookie header string ─────────────────────────────────────────
+	site, _ := url.Parse(baseURL)
 	var parts []string
-	for _, c := range capturedCookies {
-		if c.Value != "" {
-			parts = append(parts, c.Name+"="+c.Value)
+	if site != nil {
+		host := strings.ToLower(site.Hostname())
+		for _, cookie := range capturedCookies {
+			domain := strings.ToLower(strings.TrimPrefix(cookie.Domain, "."))
+			if cookie.Value != "" && domain != "" &&
+				(host == domain || (strings.HasPrefix(cookie.Domain, ".") && strings.HasSuffix(host, "."+domain))) {
+				parts = append(parts, cookie.Name+"="+cookie.Value)
+			}
 		}
 	}
-	cookieStr := strings.Join(parts, "; ")
-
-	if cookieStr == "" {
+	if len(parts) == 0 {
 		return map[string]interface{}{
 			"success": false,
 			"error":   "No cookies captured. Please try again.",
 		}
 	}
 
-	a.thinkific.cookies = cookieStr
-	a.thinkific.baseURL = baseURL
-
-	// ── Harvest course slugs from the live browser (SPA rendered) ──────────
-	// This is crucial for React/SPA Thinkific sites where plain HTTP requests
-	// only get the empty pre-render HTML shell.
-	var renderedHTML string
-	_ = chromedp.Run(ctx,
-		chromedp.Navigate(baseURL+"/enrollments"),
-		chromedp.Sleep(4*time.Second), // wait for SPA hydration
-		chromedp.OuterHTML("html", &renderedHTML, chromedp.ByQuery),
-	)
-
-	// Harvest slugs from the rendered HTML
-	a.thinkific.cachedSlugs = thinkificHarvestSlugsFromHTML(renderedHTML)
+	a.thinkific = ThinkificState{
+		cookies: strings.Join(parts, "; "), baseURL: baseURL, libraryCourses: courses,
+	}
 
 	return map[string]interface{}{"success": true}
 }
@@ -325,84 +302,87 @@ func thinkificHeaders(cookies string) map[string]string {
 
 // ── Course Listing ─────────────────────────────────────────────────────────
 
-// thinkificHarvestSlugsFromHTML extracts all course slugs from rendered HTML.
-// Uses a broad regex that catches all Thinkific URL patterns, then filters out
-// purely-numeric tokens (which are lesson/content IDs, not course slugs).
-func thinkificHarvestSlugsFromHTML(pageHTML string) []string {
-	re := regexp.MustCompile(`(?i)/courses/(?:take/|enrolled/|enroll/)?([a-zA-Z][a-zA-Z0-9_-]{2,})\b`)
-
-	skipSet := map[string]bool{
-		"take": true, "new": true, "edit": true, "enroll": true,
-		"preview": true, "sign_in": true, "sign_up": true, "enrolled": true,
-		"progress": true, "admin": true, "users": true, "bundle": true,
-		"checkout": true, "cart": true, "payment": true,
+// Only links into the course player are enrollment evidence in Learner Hub.
+const thinkificEnrollmentLinks = `
+(() => {
+	const coursePath = /^\/courses\/take\/([a-z0-9_-]+)(?:\/|$)/i;
+	const libraryPath = /^\/hub\/library(?:\/bundles\/[^/]+)?\/?$/;
+	if (!libraryPath.test(location.pathname) &&
+		!/^\/(?:hub|enrollments|enrollments\/[^/]+|dashboard|users\/student_dashboard)\/?$/.test(location.pathname)) {
+		return {ready: true, courses: [], pages: []};
 	}
-
-	numericRe := regexp.MustCompile(`^\d+$`)
-	seen := map[string]bool{}
-	var slugs []string
-
-	for _, m := range re.FindAllStringSubmatch(pageHTML, -1) {
-		slug := m[1]
-		lower := strings.ToLower(slug)
-		// Skip purely numeric strings (lesson IDs, not slugs)
-		if numericRe.MatchString(slug) {
-			continue
+	const root = document.querySelector('main') || document;
+	const courses = [];
+	const pages = [];
+	for (const link of root.querySelectorAll('a[href]')) {
+		const url = new URL(link.href, location.href);
+		if (url.origin !== location.origin) continue;
+		const match = coursePath.exec(url.pathname);
+		if (match) {
+			const card = libraryPath.test(location.pathname) ?
+				link.closest('section[aria-labelledby], article, [role="region"]') : null;
+			const heading = card?.querySelector('h2,h3,h4') || link.querySelector('h2,h3,h4');
+			const image = card?.querySelector('img') || link.querySelector('img');
+			courses.push({Slug: match[1], Name: heading?.textContent.trim() || '',
+				ImageURL: image?.currentSrc || image?.src || ''});
+		} else if (libraryPath.test(url.pathname) &&
+			(/\/bundles\//.test(url.pathname) || url.searchParams.has('page') ||
+				link.rel === 'next' || /^(next|load more)$/i.test(link.textContent.trim()))) {
+			pages.push(url.pathname + url.search);
 		}
-		if seen[lower] || skipSet[lower] {
-			continue
-		}
-		seen[lower] = true
-		slugs = append(slugs, slug)
 	}
-	return slugs
-}
+	return {ready: courses.length > 0 || pages.length > 0, courses, pages};
+})()
+`
 
-// thinkificSlugsToCourses resolves a list of slugs to full ThinkificCourse records
-// by querying the course-player API for each slug.
-// Slugs that return a non-200 or empty response are skipped (not real enrolled courses).
-func (a *App) thinkificSlugsToCourses(slugs []string, hdrs map[string]string) []ThinkificCourse {
-	seen := map[string]bool{}
+func thinkificBrowseLibrary(ctx context.Context, baseURL string) []ThinkificCourse {
+	pages := []string{"/hub/library", "/hub/library?filter=bundle", "/hub"}
 	var courses []ThinkificCourse
-
-	for _, slug := range slugs {
-		if seen[slug] {
+	seenPages := make(map[string]bool)
+	seenCourses := make(map[string]int)
+	for i := 0; i < len(pages); i++ {
+		path := pages[i]
+		if seenPages[path] {
 			continue
 		}
-		seen[slug] = true
-
-		// Validate: only include slugs that actually resolve via the API
-		detail, s, e := httpGetJSON(
-			a.thinkific.baseURL+"/api/course_player/v2/courses/"+slug, hdrs,
-		)
-		if e != nil || s != 200 {
-			continue // not a real enrolled course on this account
+		seenPages[path] = true
+		if i == 2 && len(courses) == 0 {
+			pages = append(pages, "/enrollments", "/dashboard")
 		}
-
-		name := slug
-		imageURL := ""
-
-		var dm map[string]interface{}
-		if json.Unmarshal(detail, &dm) == nil {
-			if co, ok := dm["course"].(map[string]interface{}); ok {
-				if n := jsonStr(co, "name"); n != "" {
-					name = n
+		pageCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		err := chromedp.Run(pageCtx, chromedp.Navigate(baseURL+path))
+		for err == nil {
+			var page struct {
+				Ready   bool
+				Courses []ThinkificCourse
+				Pages   []string
+			}
+			err = chromedp.Run(pageCtx, chromedp.Evaluate(thinkificEnrollmentLinks, &page))
+			if page.Ready {
+				for _, course := range page.Courses {
+					key := strings.ToLower(course.Slug)
+					if position, ok := seenCourses[key]; ok {
+						if courses[position].Name == "" {
+							courses[position].Name = course.Name
+						}
+						if courses[position].ImageURL == "" {
+							courses[position].ImageURL = course.ImageURL
+						}
+						continue
+					}
+					seenCourses[key] = len(courses)
+					courses = append(courses, course)
 				}
-				imageURL = thinkificExtractImage(co)
-			} else {
-				if n := jsonStr(dm, "name"); n != "" {
-					name = n
-				}
-				imageURL = jsonStr(dm, "logo")
+				pages = append(pages, page.Pages...)
+				break
+			}
+			select {
+			case <-pageCtx.Done():
+				err = pageCtx.Err()
+			case <-time.After(250 * time.Millisecond):
 			}
 		}
-
-		courses = append(courses, ThinkificCourse{
-			Slug:       slug,
-			Name:       name,
-			ImageURL:   imageURL,
-			FolderName: sanitizeFilename(name),
-		})
+		cancel()
 	}
 	return courses
 }
@@ -451,31 +431,32 @@ func (a *App) thinkificGetCourses() []map[string]interface{} {
 	hdrs := thinkificHeaders(a.thinkific.cookies)
 	hdrs["Referer"] = a.thinkific.baseURL + "/"
 
-	var courses []ThinkificCourse
-
-	// Strategy 1: use slugs captured from the live browser during login
-	// (most reliable — browser renders the SPA, HTTP requests only get shell HTML)
-	if len(a.thinkific.cachedSlugs) > 0 {
-		courses = a.thinkificSlugsToCourses(a.thinkific.cachedSlugs, hdrs)
-	}
-
-	// Strategy 2: enrollments JSON API
-	if len(courses) == 0 {
-		data, status, err := httpGetJSON(
-			a.thinkific.baseURL+"/api/course_player/v2/enrollments", hdrs,
-		)
-		if err == nil && status == 200 {
-			courses = a.thinkificParseEnrollments(data, hdrs)
+	courses := append([]ThinkificCourse(nil), a.thinkific.libraryCourses...)
+	for i := range courses {
+		course := &courses[i]
+		if course.Name == "" {
+			course.Name = course.Slug
+			if data, status, err := httpGetJSON(a.thinkific.baseURL+"/api/course_player/v2/courses/"+course.Slug, hdrs); err == nil && status == 200 {
+				var response map[string]interface{}
+				if json.Unmarshal(data, &response) == nil {
+					detail := jsonMap(response, "course")
+					if detail == nil {
+						detail = response
+					}
+					if name := jsonStr(detail, "name"); name != "" {
+						course.Name = name
+					}
+					if course.ImageURL == "" {
+						course.ImageURL = thinkificExtractImage(detail)
+					}
+				}
+			}
 		}
+		course.FolderName = sanitizeFilename(course.Name)
 	}
 
-	// Strategy 3: additional API variants
 	if len(courses) == 0 {
-		for _, endpoint := range []string{
-			"/api/course_player/v2/courses",
-			"/api/v0/enrollments",
-			"/api/v0/courses",
-		} {
+		for _, endpoint := range []string{"/api/course_player/v2/enrollments", "/api/v0/enrollments"} {
 			data, status, err := httpGetJSON(a.thinkific.baseURL+endpoint, hdrs)
 			if err == nil && status == 200 {
 				courses = a.thinkificParseEnrollments(data, hdrs)
@@ -486,17 +467,18 @@ func (a *App) thinkificGetCourses() []map[string]interface{} {
 		}
 	}
 
-	// Strategy 4: scrape /enrollments and /dashboard HTML via HTTP
-	// (works for server-rendered Thinkific sites, not SPAs)
-	if len(courses) == 0 {
-		courses = a.thinkificScrapeEnrollments(hdrs)
-	}
-
 	a.thinkific.courses = courses
 
 	result := make([]map[string]interface{}, len(courses))
 	for i, c := range courses {
-		dlStatus := courseDownloadStatus(filepath.Join(a.platformDir(), c.FolderName))
+		dir := filepath.Join(a.platformDir(), c.FolderName)
+		dlStatus := courseDownloadStatus(dir)
+		if dlStatus == "complete" {
+			marker, _ := os.ReadFile(filepath.Join(dir, ".complete"))
+			if string(marker) != thinkificCompleteVersion {
+				dlStatus = "partial"
+			}
+		}
 		result[i] = map[string]interface{}{
 			"name":        c.Name,
 			"preview_url": c.ImageURL,
@@ -506,7 +488,6 @@ func (a *App) thinkificGetCourses() []map[string]interface{} {
 	}
 	return result
 }
-
 
 func (a *App) thinkificParseEnrollments(data []byte, hdrs map[string]string) []ThinkificCourse {
 	var raw interface{}
@@ -592,66 +573,7 @@ func (a *App) thinkificParseEnrollments(data []byte, hdrs map[string]string) []T
 	return courses
 }
 
-func (a *App) thinkificScrapeEnrollments(hdrs map[string]string) []ThinkificCourse {
-	pageBody, status, err := httpGetJSON(a.thinkific.baseURL+"/enrollments", hdrs)
-	if err != nil || status != 200 {
-		return nil
-	}
-	pageHTML := string(pageBody)
-
-	slugRe := regexp.MustCompile(`href=["']/?courses/(?:take|enrolled|enroll)?/?([^"'/?#]+)["']`)
-	skipSet := map[string]bool{
-		"take": true, "new": true, "edit": true, "enroll": true,
-		"preview": true, "admin": true, "sign_in": true, "sign_up": true,
-		"users": true, "enrolled": true, "progress": true,
-	}
-
-	var courses []ThinkificCourse
-	seen := map[string]bool{}
-
-	for _, m := range slugRe.FindAllStringSubmatch(pageHTML, -1) {
-		slug := m[1]
-		if slug == "" || seen[slug] || skipSet[strings.ToLower(slug)] {
-			continue
-		}
-		seen[slug] = true
-
-		name := slug
-		imageURL := ""
-
-		if detail, s, e := httpGetJSON(a.thinkific.baseURL+"/api/course_player/v2/courses/"+slug, hdrs); e == nil && s == 200 {
-			var dm map[string]interface{}
-			if json.Unmarshal(detail, &dm) == nil {
-				if co, ok := dm["course"].(map[string]interface{}); ok {
-					if n := jsonStr(co, "name"); n != "" {
-						name = n
-					}
-					imageURL = thinkificExtractImage(co)
-				} else {
-					if n := jsonStr(dm, "name"); n != "" {
-						name = n
-					}
-					imageURL = thinkificExtractImage(dm)
-				}
-			}
-		}
-
-		// Final fallback: scrape og:image from the course HTML page
-		if imageURL == "" {
-			imageURL = thinkificScrapeOGImage(a.thinkific.baseURL+"/courses/"+slug, hdrs)
-		}
-
-		courses = append(courses, ThinkificCourse{
-			Slug:       slug,
-			Name:       name,
-			ImageURL:   imageURL,
-			FolderName: sanitizeFilename(name),
-		})
-	}
-	return courses
-}
-
-// ── Download Orchestration ─────────────────────────────────────────────────
+const thinkificCompleteVersion = "thinkific-v2"
 
 func (a *App) thinkificDownloadBatch(indices []int) {
 	a.emit("batch_started", map[string]interface{}{"count": len(indices)})
@@ -712,7 +634,15 @@ func (a *App) thinkificDownloadOneAttempt(index int) (ok bool, retryable bool) {
 	hdrs["Referer"] = a.thinkific.baseURL + "/"
 
 	courseDir := filepath.Join(a.platformDir(), course.FolderName)
-	os.MkdirAll(courseDir, 0755)
+	if err := os.MkdirAll(courseDir, 0755); err != nil {
+		a.emit("dl_error", map[string]interface{}{"index": index, "message": "Could not create course folder."})
+		return false, false
+	}
+	marker := filepath.Join(courseDir, ".complete")
+	if err := os.Remove(marker); err != nil && !os.IsNotExist(err) {
+		a.emit("dl_error", map[string]interface{}{"index": index, "message": "Could not reset course completion status."})
+		return false, false
+	}
 	a.emit("dl_started", map[string]interface{}{"index": index, "folder": courseDir})
 
 	// Clean leftover .part files
@@ -741,6 +671,10 @@ func (a *App) thinkificDownloadOneAttempt(index int) (ok bool, retryable bool) {
 	courseObj := jsonMap(courseData, "course")
 	contents := jsonArray(courseData, "contents")
 	chapters := jsonArray(courseData, "chapters")
+	if len(contents) == 0 {
+		a.emit("dl_error", map[string]interface{}{"index": index, "message": "Thinkific returned no lessons."})
+		return false, true
+	}
 
 	// Build chapter-id → name map
 	chMap := map[float64]string{}
@@ -777,21 +711,7 @@ func (a *App) thinkificDownloadOneAttempt(index int) (ok bool, retryable bool) {
 		}
 	}
 
-	// Track chapter index for folder numbering
-	chapterOrder := map[float64]int{}
-	for _, ch := range chapters {
-		if cm2, ok2 := ch.(map[string]interface{}); ok2 {
-			if id, ok3 := cm2["id"].(float64); ok3 {
-				// position field (1-based), fallback to insertion order
-				pos := int(id) // will be overwritten below
-				if p, ok4 := cm2["position"].(float64); ok4 {
-					pos = int(p)
-				}
-				chapterOrder[id] = pos
-			}
-		}
-	}
-	// If positions are all 0 or missing, assign sequential order
+	// Preserve the existing numbered chapter folders for partial backups.
 	chSeq := map[float64]int{}
 	seqIdx := 1
 	for _, ch := range chapters {
@@ -814,6 +734,7 @@ func (a *App) thinkificDownloadOneAttempt(index int) (ok bool, retryable bool) {
 		pad = 2
 	}
 
+	var failedLessons []string
 	for i, rawContent := range contents {
 		if a.cancel.Load() {
 			a.emit("dl_cancelled", map[string]interface{}{"index": index})
@@ -822,6 +743,7 @@ func (a *App) thinkificDownloadOneAttempt(index int) (ok bool, retryable bool) {
 
 		cm, ok2 := rawContent.(map[string]interface{})
 		if !ok2 {
+			failedLessons = append(failedLessons, fmt.Sprintf("Lesson %d", i+1))
 			continue
 		}
 
@@ -855,7 +777,10 @@ func (a *App) thinkificDownloadOneAttempt(index int) (ok bool, retryable bool) {
 			chFolderName = fmt.Sprintf("%0*d. %s", chPad, chIdx, sanitizeFilename(chName))
 		}
 		chDir := filepath.Join(courseDir, chFolderName)
-		os.MkdirAll(chDir, 0755)
+		if err := os.MkdirAll(chDir, 0755); err != nil {
+			failedLessons = append(failedLessons, lessonName+" (cannot create folder)")
+			continue
+		}
 
 		a.emit("dl_progress", map[string]interface{}{
 			"index": index, "current": current, "total": total,
@@ -863,185 +788,225 @@ func (a *App) thinkificDownloadOneAttempt(index int) (ok bool, retryable bool) {
 		})
 
 		if lessonID == 0 {
+			failedLessons = append(failedLessons, lessonName+" (missing lesson ID)")
 			continue
 		}
 
+		var lessonErr error
 		switch ctype {
+		case "Pdf":
+			lessonErr = a.thinkificDownloadPDF(lessonID, filepath.Join(chDir, safeName+".pdf"), hdrs)
 		case "Download":
-			a.thinkificDownloadFiles(lessonID, safeName, chDir, hdrs, index, current, total, lessonName)
+			lessonErr = a.thinkificDownloadFiles(lessonID, safeName, chDir, hdrs)
 		case "HtmlItem":
-			a.thinkificSaveHTMLItem(lessonID, safeName, chDir, hdrs)
+			lessonErr = a.thinkificSaveHTMLItem(lessonID, safeName, chDir, hdrs)
 		default:
-			a.thinkificDownloadLesson(lessonID, safeName, chDir, hdrs, index, current, total, lessonName, course.Slug)
+			lessonErr = a.thinkificDownloadLesson(lessonID, safeName, chDir, hdrs, index, current, total, lessonName)
 		}
-
+		if lessonErr != nil {
+			failedLessons = append(failedLessons, lessonName+" ("+lessonErr.Error()+")")
+		} else {
+			a.emit("dl_progress", map[string]interface{}{
+				"index": index, "current": current, "total": total,
+				"filename": lessonName, "percent": 100,
+			})
+		}
 		time.Sleep(300 * time.Millisecond)
 	}
 
-	markCourseComplete(courseDir)
+	if a.cancel.Load() {
+		a.emit("dl_cancelled", map[string]interface{}{"index": index})
+		return false, false
+	}
+	if len(failedLessons) > 0 {
+		a.emit("dl_error", map[string]interface{}{
+			"index":   index,
+			"message": fmt.Sprintf("%d lessons incomplete. %s", len(failedLessons), strings.Join(failedLessons, "; ")),
+		})
+		return false, false
+	}
+	if err := os.WriteFile(marker, []byte(thinkificCompleteVersion), 0644); err != nil {
+		a.emit("dl_error", map[string]interface{}{"index": index, "message": "Could not save course completion status."})
+		return false, false
+	}
 	a.emit("dl_complete", map[string]interface{}{"index": index, "folder": courseDir})
 	return true, false
 }
 
 // ── Lesson Downloaders ─────────────────────────────────────────────────────
 
+func (a *App) thinkificLessonData(resource string, id int, hdrs map[string]string) (map[string]interface{}, error) {
+	endpoint := fmt.Sprintf("%s/api/course_player/v2/%s/%d", a.thinkific.baseURL, resource, id)
+	data, status, err := httpGetJSON(endpoint, hdrs)
+	if err != nil || status != 200 {
+		return nil, fmt.Errorf("could not fetch %s (HTTP %d)", resource, status)
+	}
+	var response map[string]interface{}
+	if err := json.Unmarshal(data, &response); err != nil || response == nil {
+		return nil, fmt.Errorf("invalid %s response", resource)
+	}
+	return response, nil
+}
+
+func (a *App) thinkificDownloadPDF(id int, dest string, hdrs map[string]string) error {
+	if thinkificIsPDF(dest) {
+		return nil
+	}
+	response, err := a.thinkificLessonData("pdfs", id, hdrs)
+	if err != nil {
+		return err
+	}
+	pdf := jsonMap(response, "pdf")
+	if pdf == nil {
+		pdf = response
+	}
+	if downloadable, ok := pdf["downloadable"].(bool); ok && !downloadable {
+		return fmt.Errorf("download disabled by Thinkific")
+	}
+	if jsonStr(pdf, "url") == "" {
+		return fmt.Errorf("missing PDF download URL")
+	}
+	temp := dest + ".part"
+	defer os.Remove(temp)
+	if err := a.thinkificSaveAsset(jsonStr(pdf, "url"), temp, hdrs); err != nil {
+		return fmt.Errorf("PDF download failed")
+	}
+	if !thinkificIsPDF(temp) {
+		return fmt.Errorf("download did not contain a PDF")
+	}
+	return os.Rename(temp, dest)
+}
+
+func thinkificIsPDF(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	var header [5]byte
+	_, err = io.ReadFull(f, header[:])
+	return err == nil && string(header[:]) == "%PDF-"
+}
+
+func (a *App) thinkificSaveAsset(rawURL, dest string, hdrs map[string]string) error {
+	base, err := url.Parse(a.thinkific.baseURL)
+	if err != nil {
+		return err
+	}
+	asset, err := base.Parse(rawURL)
+	if err != nil || asset.Host == "" || (asset.Scheme != "https" && asset.Scheme != "http") {
+		return fmt.Errorf("invalid attachment URL")
+	}
+	headers := map[string]string{"User-Agent": hdrs["User-Agent"], "Referer": hdrs["Referer"], "Accept": "*/*"}
+	if asset.Scheme == base.Scheme && strings.EqualFold(asset.Host, base.Host) {
+		headers["Cookie"] = hdrs["Cookie"]
+	}
+	return a.downloadToFile(asset.String(), dest, headers, nil)
+}
+
 func (a *App) thinkificDownloadLesson(
 	lessonID int, safeName, chDir string,
 	hdrs map[string]string,
 	index, current, total int,
-	lessonName, _ string,
-) {
-	data, status, err := httpGetJSON(
-		fmt.Sprintf("%s/api/course_player/v2/lessons/%d", a.thinkific.baseURL, lessonID),
-		hdrs,
-	)
-	if err != nil || status != 200 {
-		a.emit("dl_progress", map[string]interface{}{
-			"index": index, "current": current, "total": total,
-			"filename": lessonName + " (fetch failed)", "percent": 0,
-		})
-		return
+	lessonName string,
+) error {
+	response, err := a.thinkificLessonData("lessons", lessonID, hdrs)
+	if err != nil {
+		return err
 	}
 
-	var lessonData map[string]interface{}
-	if json.Unmarshal(data, &lessonData) != nil {
-		return
-	}
-
-	lesson := jsonMap(lessonData, "lesson")
+	lesson := jsonMap(response, "lesson")
 	if lesson == nil {
-		lesson = lessonData
+		lesson = response
 	}
-	files := jsonArray(lessonData, "download_files")
+	if err := a.thinkificSaveHTML(jsonStr(lesson, "html_text"),
+		filepath.Join(chDir, safeName+".html"), lessonName); err != nil {
+		return err
+	}
 
-	// 1. Save HTML body
-	a.thinkificSaveHTML(jsonStr(lesson, "html_text"),
-		filepath.Join(chDir, safeName+".html"), lessonName)
-
-	// 2. Download video
 	videoURL := jsonStr(lesson, "video_url")
 	if videoURL == "" {
 		videoURL = jsonStr(lesson, "video_embed_url")
 	}
 	if videoURL != "" {
-		_ = a.thinkificDownloadVideo(videoURL,
+		if err := a.thinkificDownloadVideo(videoURL,
 			filepath.Join(chDir, safeName+".mp4"),
-			index, current, total, lessonName)
+			index, current, total, lessonName); err != nil {
+			return fmt.Errorf("video download failed")
+		}
 	}
+	files := jsonArray(response, "download_files")
+	if len(files) == 0 {
+		files = jsonArray(lesson, "download_files")
+	}
+	return a.thinkificSaveAttachments(files, safeName, chDir, hdrs)
+}
 
-	// 3. File attachments
-	for _, f := range files {
-		fm, ok2 := f.(map[string]interface{})
-		if !ok2 {
+func (a *App) thinkificDownloadFiles(lessonID int, safeName, chDir string, hdrs map[string]string) error {
+	for _, resource := range []string{"downloads", "lessons"} {
+		response, err := a.thinkificLessonData(resource, lessonID, hdrs)
+		if err != nil {
 			continue
 		}
-		dlURL := jsonStr(fm, "download_url")
-		fname := jsonStr(fm, "file_name")
-		if fname == "" {
-			fname = jsonStr(fm, "label")
-		}
-		if fname == "" {
-			fname = "attachment"
-		}
-		if dlURL != "" {
-			dest := filepath.Join(chDir, sanitizeFilename(fname))
-			if _, err2 := os.Stat(dest); os.IsNotExist(err2) {
-				downloadToFileSimple(dlURL, dest, hdrs)
+		files := jsonArray(response, "download_files")
+		for _, key := range []string{"download", "lesson"} {
+			if len(files) == 0 {
+				files = jsonArray(jsonMap(response, key), "download_files")
 			}
 		}
-	}
-
-	a.emit("dl_progress", map[string]interface{}{
-		"index": index, "current": current, "total": total,
-		"filename": lessonName, "percent": 100,
-	})
-}
-
-func (a *App) thinkificDownloadFiles(
-	lessonID int, _ string, chDir string,
-	hdrs map[string]string,
-	index, current, total int,
-	lessonName string,
-) {
-	data, status, err := httpGetJSON(
-		fmt.Sprintf("%s/api/course_player/v2/downloads/%d", a.thinkific.baseURL, lessonID),
-		hdrs,
-	)
-	if err != nil || status != 200 {
-		data, status, err = httpGetJSON(
-			fmt.Sprintf("%s/api/course_player/v2/lessons/%d", a.thinkific.baseURL, lessonID),
-			hdrs,
-		)
-		if err != nil || status != 200 {
-			return
+		if len(files) > 0 {
+			return a.thinkificSaveAttachments(files, safeName, chDir, hdrs)
 		}
 	}
+	return fmt.Errorf("Thinkific returned no attachment links")
+}
 
-	var resp map[string]interface{}
-	if json.Unmarshal(data, &resp) != nil {
-		return
-	}
-
-	for _, f := range jsonArray(resp, "download_files") {
-		fm, ok2 := f.(map[string]interface{})
-		if !ok2 {
+func (a *App) thinkificSaveAttachments(files []interface{}, safeName, chDir string, hdrs map[string]string) error {
+	var failed int
+	for i, item := range files {
+		file, _ := item.(map[string]interface{})
+		rawURL := jsonStr(file, "download_url")
+		if rawURL == "" {
+			failed++
 			continue
 		}
-		dlURL := jsonStr(fm, "download_url")
-		fname := jsonStr(fm, "file_name")
-		if fname == "" {
-			fname = jsonStr(fm, "label")
+		name := jsonStr(file, "file_name")
+		if name == "" {
+			name = jsonStr(file, "label")
 		}
-		if fname == "" {
-			fname = "file"
+		if name == "" {
+			name = "attachment"
 		}
-		if dlURL != "" {
-			dest := filepath.Join(chDir, sanitizeFilename(fname))
-			if _, err2 := os.Stat(dest); os.IsNotExist(err2) {
-				downloadToFileSimple(dlURL, dest, hdrs)
-			}
+		dest := filepath.Join(chDir, fmt.Sprintf("%s - %02d - %s", safeName, i+1, sanitizeFilename(name)))
+		if info, err := os.Stat(dest); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+			continue
+		}
+		if err := a.thinkificSaveAsset(rawURL, dest, hdrs); err != nil {
+			failed++
 		}
 	}
-
-	a.emit("dl_progress", map[string]interface{}{
-		"index": index, "current": current, "total": total,
-		"filename": lessonName, "percent": 100,
-	})
+	if failed != 0 {
+		return fmt.Errorf("%d attachment downloads failed", failed)
+	}
+	return nil
 }
 
-func (a *App) thinkificSaveHTMLItem(
-	lessonID int, safeName, chDir string,
-	hdrs map[string]string,
-) {
-	data, status, err := httpGetJSON(
-		fmt.Sprintf("%s/api/course_player/v2/html_items/%d", a.thinkific.baseURL, lessonID),
-		hdrs,
-	)
-	if err != nil || status != 200 {
-		return
+func (a *App) thinkificSaveHTMLItem(lessonID int, safeName, chDir string, hdrs map[string]string) error {
+	response, err := a.thinkificLessonData("html_items", lessonID, hdrs)
+	if err != nil {
+		return err
 	}
-	var resp map[string]interface{}
-	if json.Unmarshal(data, &resp) != nil {
-		return
+	item := jsonMap(response, "html_item")
+	if item == nil {
+		item = response
 	}
-
-	htmlItem := jsonMap(resp, "html_item")
-	if htmlItem == nil {
-		htmlItem = resp
+	for _, key := range []string{"html_text", "body", "content"} {
+		if content := jsonStr(item, key); strings.TrimSpace(content) != "" {
+			return a.thinkificSaveHTML(content, filepath.Join(chDir, safeName+".html"), safeName)
+		}
 	}
-
-	content := jsonStr(htmlItem, "html_text")
-	if content == "" {
-		content = jsonStr(htmlItem, "body")
-	}
-	if content == "" {
-		content = jsonStr(htmlItem, "content")
-	}
-
-	a.thinkificSaveHTML(content, filepath.Join(chDir, safeName+".html"), safeName)
+	return fmt.Errorf("Thinkific returned an empty text lesson")
 }
-
-// ── Video Download ─────────────────────────────────────────────────────────
 
 var wistiaIDRe = regexp.MustCompile(
 	`(?i)(?:wistia_async_|fast\.wistia\.com/embed/(?:medias|iframe)/|hashedId["']?\s*[:=]\s*["'])([a-z0-9]+)`)
@@ -1140,13 +1105,13 @@ func (a *App) thinkificDownloadVideo(
 
 // ── HTML Saver ─────────────────────────────────────────────────────────────
 
-func (a *App) thinkificSaveHTML(content, filePath, title string) {
+func (a *App) thinkificSaveHTML(content, filePath, title string) error {
 	content = strings.TrimSpace(content)
 	if content == "" {
-		return
+		return nil
 	}
 	if _, err := os.Stat(filePath); err == nil {
-		return
+		return nil
 	}
 
 	doc := fmt.Sprintf(`<!DOCTYPE html>
@@ -1167,5 +1132,5 @@ img { max-width: 100%%; } a { color: #0066cc; }
 		content,
 	)
 
-	os.WriteFile(filePath, []byte(doc), 0644)
+	return os.WriteFile(filePath, []byte(doc), 0644)
 }
