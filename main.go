@@ -40,7 +40,7 @@ func main() {
 			Assets: assets,
 		},
 		OnStartup:  app.startup,
-		OnShutdown: func(context.Context) { app.closeSkoolBrowser() },
+		OnShutdown: func(context.Context) { app.closeSkoolBrowser(); app.closeKajabiBrowser() },
 		Bind: []interface{}{
 			app,
 		},

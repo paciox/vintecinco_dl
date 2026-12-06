@@ -13,6 +13,7 @@ import (
 // KajabiState holds auth state and cached data for Kajabi.
 // Kajabi organizes courses under "sites" — users may have access to multiple sites.
 type KajabiState struct {
+	web       *kajabiWebSession
 	token     string
 	email     string
 	loginData map[string]interface{} // response from step 1 (contains login token)
@@ -23,6 +24,7 @@ type KajabiState struct {
 
 // KajabiCourse represents a single course (product) on Kajabi.
 type KajabiCourse struct {
+	WebURL     string
 	Raw        map[string]interface{} // original JSON from the API
 	ID         string
 	Name       string
@@ -35,12 +37,12 @@ type KajabiCourse struct {
 func (a *App) kajabiHeaders() map[string]string {
 	h := map[string]string{
 		"User-Agent":           "KajabiMobileApp",
-		"Kjb-App-Id":          "Kajabi",
-		"KJB-DP":              "ANDROID",
-		"Content-Type":        "application/json",
-		"KJB-SITE-ID":         a.kajabi.siteID,
+		"Kjb-App-Id":           "Kajabi",
+		"KJB-DP":               "ANDROID",
+		"Content-Type":         "application/json",
+		"KJB-SITE-ID":          a.kajabi.siteID,
 		"Kjb-Template-Variant": "KMA",
-		"template_version":    "4.7.3",
+		"template_version":     "4.7.3",
 	}
 	if a.kajabi.token != "" {
 		h["Authorization"] = a.kajabi.token
@@ -49,7 +51,7 @@ func (a *App) kajabiHeaders() map[string]string {
 }
 
 // kajabiAPIGet performs a GET request to the Kajabi API with automatic retry
-// on 403 (forbidden) and 429 (rate limit) responses, up to 3 attempts
+// on 429 (rate limit) responses, up to 3 attempts
 // with exponential backoff.
 func (a *App) kajabiAPIGet(url string) ([]byte, int, error) {
 	hdrs := a.kajabiHeaders()
@@ -58,7 +60,7 @@ func (a *App) kajabiAPIGet(url string) ([]byte, int, error) {
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
 		data, status, err = httpGetJSON(url, hdrs)
-		if status == 403 || status == 429 {
+		if status == 429 && attempt < 2 {
 			time.Sleep(time.Duration(3*(attempt+1)) * time.Second)
 			continue
 		}
@@ -69,14 +71,14 @@ func (a *App) kajabiAPIGet(url string) ([]byte, int, error) {
 
 // kajabiFetchSites retrieves the list of sites the user has access to.
 // The API response can be either a JSON array or an object with "data"/"sites" key.
-func (a *App) kajabiFetchSites() []map[string]interface{} {
+func (a *App) kajabiFetchSites() ([]map[string]interface{}, int, error) {
 	data, status, err := a.kajabiAPIGet("https://app.kajabi.com/api/mobile/v2/sites")
 	if err != nil || status != 200 {
-		return nil
+		return nil, status, err
 	}
 	var parsed interface{}
-	if json.Unmarshal(data, &parsed) != nil {
-		return nil
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return nil, status, err
 	}
 
 	// Handle both array and object response formats
@@ -98,7 +100,7 @@ func (a *App) kajabiFetchSites() []map[string]interface{} {
 			result = append(result, sm)
 		}
 	}
-	return result
+	return result, status, nil
 }
 
 // kajabiLogin handles the 2-step OTP authentication flow:
@@ -107,6 +109,9 @@ func (a *App) kajabiFetchSites() []map[string]interface{} {
 //
 // On success, fetches sites and returns them as "subgroups" for the frontend.
 func (a *App) kajabiLogin(email, password string) map[string]interface{} {
+	if origin, ok := kajabiSiteURL(email); ok && password == "" {
+		return a.kajabiWebLogin(origin)
+	}
 	if password == "" && email == "" {
 		return map[string]interface{}{"success": false, "error": "No saved session"}
 	}
@@ -123,7 +128,7 @@ func (a *App) kajabiLogin(email, password string) map[string]interface{} {
 		defer resp.Body.Close()
 
 		if resp.StatusCode != 200 {
-			return map[string]interface{}{"success": false, "error": fmt.Sprintf("Error sending OTP (HTTP %d)", resp.StatusCode)}
+			return kajabiLoginFailure("Error sending OTP", resp.StatusCode)
 		}
 
 		var loginResp map[string]interface{}
@@ -170,7 +175,7 @@ func (a *App) kajabiLogin(email, password string) map[string]interface{} {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != 200 {
-		return map[string]interface{}{"success": false, "error": fmt.Sprintf("OTP verification failed (HTTP %d)", resp.StatusCode)}
+		return kajabiLoginFailure("OTP verification failed", resp.StatusCode)
 	}
 
 	var result map[string]interface{}
@@ -206,7 +211,13 @@ func (a *App) kajabiLogin(email, password string) map[string]interface{} {
 	a.kajabi.email = otpEmail
 
 	// Fetch sites
-	sites := a.kajabiFetchSites()
+	sites, status, err := a.kajabiFetchSites()
+	if status != 0 && status != 200 {
+		return kajabiLoginFailure("Could not load Kajabi sites", status)
+	}
+	if err != nil {
+		return map[string]interface{}{"success": false, "error": fmt.Sprintf("Could not load Kajabi sites: %v", err)}
+	}
 	if len(sites) == 0 {
 		return map[string]interface{}{"success": false, "error": "No sites found"}
 	}
@@ -223,9 +234,19 @@ func (a *App) kajabiLogin(email, password string) map[string]interface{} {
 	return map[string]interface{}{"success": true, "subgroups": subgroups}
 }
 
+func kajabiLoginFailure(message string, status int) map[string]interface{} {
+	if status == 403 {
+		message += ". Kajabi rejected mobile sign-in. Enter the course website address to log in with Chrome."
+	}
+	return map[string]interface{}{"success": false, "error": fmt.Sprintf("%s (HTTP %d)", message, status), "website_login": status == 403}
+}
+
 // kajabiGetCourses fetches all courses (products) for the currently selected site.
 // Handles pagination (50 per page) and auto-selects the first site if needed.
 func (a *App) kajabiGetCourses() []map[string]interface{} {
+	if a.kajabi.web != nil {
+		return a.kajabiCourseList(a.kajabi.courses)
+	}
 	if a.kajabi.siteID == "" && len(a.kajabi.sites) > 0 {
 		a.kajabi.siteID = jsonStr(a.kajabi.sites[0], "id")
 	}
@@ -275,8 +296,10 @@ func (a *App) kajabiGetCourses() []map[string]interface{} {
 	}
 
 	a.kajabi.courses = courses
+	return a.kajabiCourseList(courses)
+}
 
-	// Build frontend-friendly response
+func (a *App) kajabiCourseList(courses []KajabiCourse) []map[string]interface{} {
 	result := make([]map[string]interface{}, len(courses))
 	for i, c := range courses {
 		dlStatus := courseDownloadStatus(filepath.Join(a.platformDir(), c.FolderName))
@@ -524,6 +547,9 @@ func (a *App) kajabiDownloadOne(index int) bool {
 	}
 
 	course := a.kajabi.courses[index]
+	if a.kajabi.web != nil && course.WebURL != "" {
+		return a.kajabiWebDownload(index, course)
+	}
 	courseFolder := filepath.Join(a.platformDir(), course.FolderName)
 	os.MkdirAll(courseFolder, 0755)
 
@@ -586,7 +612,7 @@ func (a *App) kajabiDownloadOne(index int) bool {
 		a.emit("dl_progress", map[string]interface{}{
 			"index": index, "current": donePosts, "total": totalPosts,
 			"filename": fmt.Sprintf("Module %d/%d: %s", ci+1, len(categories), jsonStr(cm, "title")),
-			"percent": 0,
+			"percent":  0,
 		})
 
 		donePosts = a.kajabiDownloadCategory(a.kajabi.siteID, course.ID, cm,

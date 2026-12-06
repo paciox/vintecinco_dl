@@ -24,17 +24,18 @@ type App struct {
 	ytdlpCmd       *exec.Cmd       // current yt-dlp process, if any (for kill on cancel)
 	mu             sync.Mutex      // protects ytdlpCmd
 
-	kiwify       KiwifyState
-	gumroad      GumroadState
-	hotmart      HotmartState
-	teachable    TeachableState
-	kajabi       KajabiState
-	skoolLoginMu sync.Mutex
-	skool        SkoolState
-	pluralsight  PluralSightState
-	greatcourses GreatCoursesState
-	masterclass  MasterClassState
-	thinkific    ThinkificState
+	kiwify        KiwifyState
+	gumroad       GumroadState
+	hotmart       HotmartState
+	teachable     TeachableState
+	kajabi        KajabiState
+	kajabiLoginMu sync.Mutex
+	skoolLoginMu  sync.Mutex
+	skool         SkoolState
+	pluralsight   PluralSightState
+	greatcourses  GreatCoursesState
+	masterclass   MasterClassState
+	thinkific     ThinkificState
 }
 
 // NewApp creates a fresh App with zero-value state (no platform selected).
@@ -288,6 +289,7 @@ func (a *App) Logout() {
 	case "teachable":
 		a.teachable = TeachableState{}
 	case "kajabi":
+		a.closeKajabiBrowser()
 		a.kajabi = KajabiState{}
 	case "skool":
 		a.closeSkoolBrowser()
