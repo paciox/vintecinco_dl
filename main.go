@@ -26,11 +26,13 @@ import (
 //go:embed all:frontend
 var assets embed.FS
 
+var windowTitle = "vintecinco_dl"
+
 func main() {
 	app := NewApp()
 
 	err := wails.Run(&options.App{
-		Title:            "vintecinco_dl",
+		Title:            windowTitle,
 		Width:            900,
 		Height:           650,
 		MinWidth:         600,

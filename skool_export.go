@@ -25,7 +25,7 @@ import (
 	"time"
 )
 
-const skoolCompleteVersion = "skool-v2"
+const skoolCompleteVersion = "skool-v3"
 const skoolManifestName = ".skool-files.json"
 const skoolFailureReport = "skool-incomplete.txt"
 
@@ -206,6 +206,13 @@ func (a *App) skoolExportLesson(group, course, module, title, dir string, links 
 			name := jsonStr(resource, "title")
 			if name == "" {
 				name = "Resource"
+			}
+			if fileID := skoolField(resource, "file_id", "fileId"); fileID != "" {
+				fileName := skoolField(resource, "file_name", "fileName")
+				contentType := skoolField(resource, "file_content_type", "fileContentType")
+				saved := export.saveClassroomFile(fileID, fileName, name, contentType)
+				page.WriteString("<li>" + skoolLink(saved, name) + "</li>")
+				continue
 			}
 			ext := skoolResourceExtension(dest)
 			contentType := ""
@@ -422,6 +429,70 @@ func skoolValidAsset(path, ext string, size int64) bool {
 		return err == nil
 	}
 	return true
+}
+
+// Native classroom attachments supply a file ID instead of an external link.
+var skoolFileID = regexp.MustCompile("^[a-fA-F0-9]{32}$")
+var skoolFileExtension = regexp.MustCompile("^[.][a-z0-9]{1,14}$")
+
+func (e *skoolLessonExport) saveClassroomFile(id, fileName, title, contentType string) string {
+	if !skoolFileID.MatchString(id) {
+		e.failed = append(e.failed, "invalid Skool attachment ID for "+title)
+		return ""
+	}
+	ext := strings.ToLower(filepath.Ext(fileName))
+	if !skoolFileExtension.MatchString(ext) {
+		ext = ".bin"
+		mediaType, _, _ := mime.ParseMediaType(contentType)
+		extensions, _ := mime.ExtensionsByType(mediaType)
+		for _, candidate := range extensions {
+			if skoolFileExtension.MatchString(candidate) {
+				ext = candidate
+				break
+			}
+		}
+	}
+	stem := strings.TrimRight(sanitizeFilename(strings.TrimSuffix(fileName, filepath.Ext(fileName))), " .")
+	if stem == "" {
+		stem = "attachment"
+	}
+	name := filepath.Join("assets", id, stem+ext)
+	path := filepath.Join(e.dir, name)
+	if skoolValidAsset(path, ext, e.previous[name]) {
+		e.recordMedia(name, true)
+		return filepath.ToSlash(name)
+	}
+	if e.app.cancel.Load() {
+		return ""
+	}
+	e.activity("file")
+	data, err := e.app.skool.browser.request("POST", skoolAPIBase+"/files/"+id+"/download-url", false)
+	if err != nil {
+		e.failed = append(e.failed, "could not resolve Skool attachment "+title+": "+err.Error())
+		return ""
+	}
+	address := skoolField(data, "url", "download_url", "downloadUrl", "read_url", "readUrl")
+	if address == "" {
+		address = skoolField(jsonMap(data, "data"), "url", "download_url", "downloadUrl", "read_url", "readUrl")
+	}
+	if target := skoolWebURL(address); target == nil || target.Scheme != "https" {
+		e.failed = append(e.failed, "Skool did not return a download URL for "+title)
+		return ""
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+		e.failed = append(e.failed, "could not create the attachment folder for "+title)
+		return ""
+	}
+	temp := path + ".pending"
+	defer os.Remove(temp)
+	err = e.app.downloadToFile(address, temp, map[string]string{"Referer": skoolWebBase + "/"}, nil)
+	if err != nil || !skoolValidAsset(temp, ext, 0) || os.Rename(temp, path) != nil {
+		e.failed = append(e.failed, "could not save Skool attachment "+title)
+		return ""
+	}
+	e.recordMedia(name, false)
+	e.checkpoint()
+	return filepath.ToSlash(name)
 }
 
 func (e *skoolLessonExport) saveAsset(address, name, contentType, legacy string, inline bool) string {

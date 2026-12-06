@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -56,10 +57,14 @@ func (a *App) startup(ctx context.Context) {
 // to the frontend (platform id + download folder path).
 func (a *App) SelectPlatform(id string) map[string]interface{} {
 	a.activePlatform = id
-	return map[string]interface{}{
+	config := map[string]interface{}{
 		"platform": id,
 		"folder":   a.downloadDir,
 	}
+	if id == "kajabi" {
+		config["kajabi_site"] = kajabiRememberedSite()
+	}
+	return config
 }
 
 // GoBack cancels any running download and clears the active platform,
@@ -277,7 +282,7 @@ func (a *App) OpenCourseFolder(index int) {
 }
 
 // Logout cancels downloads and resets authentication state for the active platform.
-func (a *App) Logout() {
+func (a *App) Logout() error {
 	a.Cancel()
 	switch a.activePlatform {
 	case "kiwify":
@@ -289,7 +294,18 @@ func (a *App) Logout() {
 	case "teachable":
 		a.teachable = TeachableState{}
 	case "kajabi":
-		a.closeKajabiBrowser()
+		a.kajabiLoginMu.Lock()
+		defer a.kajabiLoginMu.Unlock()
+		if session := a.kajabi.web; session != nil {
+			root, err := kajabiBrowserRoot()
+			if err != nil {
+				return err
+			}
+			a.closeKajabiBrowser()
+			if err := kajabiRemoveBrowserProfile(root, session.origin); err != nil {
+				return fmt.Errorf("could not clear the Kajabi sign-in: %w", err)
+			}
+		}
 		a.kajabi = KajabiState{}
 	case "skool":
 		a.closeSkoolBrowser()
@@ -303,6 +319,7 @@ func (a *App) Logout() {
 	case "thinkific":
 		a.thinkific = ThinkificState{}
 	}
+	return nil
 }
 
 // GetDownloadDir returns the current download directory path.

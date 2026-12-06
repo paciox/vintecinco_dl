@@ -171,6 +171,10 @@ func skoolParseGroups(groups []interface{}) []SkoolGroup {
 }
 
 func (b *skoolBrowser) get(address string, classroom bool) (map[string]interface{}, error) {
+	return b.request("GET", address, classroom)
+}
+
+func (b *skoolBrowser) request(method, address string, classroom bool) (map[string]interface{}, error) {
 	if b == nil || b.ctx.Err() != nil {
 		return nil, fmt.Errorf("open Skool again to sign in")
 	}
@@ -184,7 +188,7 @@ func (b *skoolBrowser) get(address string, classroom bool) (map[string]interface
 	// Pass only the classroom data used by the downloader back to Go.
 	script := fmt.Sprintf(`(async () => {
 		if (location.origin !== %q) return {status: 401};
-		const response = await fetch(%q, {credentials: "include", signal: AbortSignal.timeout(22000)});
+		const response = await fetch(%q, {method: %q, credentials: "include", signal: AbortSignal.timeout(22000)});
 		if (new URL(response.url).pathname === "/login") return {status: 401};
 		if (!response.ok) return {status: response.status};
 		if (!%t) return {status: response.status, body: await response.text()};
@@ -194,7 +198,7 @@ func (b *skoolBrowser) get(address string, classroom bool) (map[string]interface
 		const props = JSON.parse(script.textContent).props?.pageProps;
 		if (!props?.self?.id) return {status: 401};
 		return {status: response.status, data: {allCourses: props.allCourses, course: props.course, selectedModule: props.selectedModule, pinnedPosts: props.pinnedPosts, video: props.video, postTree: props.postTree}};
-	})()`, skoolWebBase, address, classroom)
+	})()`, skoolWebBase, address, method, classroom)
 	err := chromedp.Run(ctx, chromedp.Evaluate(script, &response, func(p *cdpruntime.EvaluateParams) *cdpruntime.EvaluateParams {
 		return p.WithAwaitPromise(true)
 	}))
@@ -206,7 +210,7 @@ func (b *skoolBrowser) get(address string, classroom bool) (map[string]interface
 		return nil, fmt.Errorf("Skool sign-in is required")
 	case 403:
 		return nil, fmt.Errorf("Skool refused access (HTTP 403) in the browser")
-	case 200:
+	case 200, 201:
 		if response.Body != "" {
 			if err := json.Unmarshal([]byte(response.Body), &response.Data); err != nil {
 				return nil, fmt.Errorf("Skool returned an unexpected response")

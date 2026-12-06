@@ -110,9 +110,12 @@ func (a *App) kajabiFetchSites() ([]map[string]interface{}, int, error) {
 // On success, fetches sites and returns them as "subgroups" for the frontend.
 func (a *App) kajabiLogin(email, password string) map[string]interface{} {
 	if origin, ok := kajabiSiteURL(email); ok && password == "" {
-		return a.kajabiWebLogin(origin)
+		return a.kajabiWebLogin(origin, false)
 	}
 	if password == "" && email == "" {
+		if origin := kajabiRememberedSite(); origin != "" {
+			return a.kajabiWebLogin(origin, true)
+		}
 		return map[string]interface{}{"success": false, "error": "No saved session"}
 	}
 
